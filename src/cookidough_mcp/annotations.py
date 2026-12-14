@@ -72,7 +72,7 @@ _TTS_PATTERN = re.compile(
     # cannot match and be dropped later by the runtime guard.
     r"(?=\d)"
     r"(?:(?P<minutes>\d+)\s*(?:Min\.?|minutes?|minuten?)\s*)?"
-    r"(?:(?P<seconds>\d+)\s*(?:Sek\.?|seconds?|sekunden?)\s*)?"
+    r"(?:(?P<seconds>\d+)\s*(?:Sek\.?|sec\.?|seconds?|sekunden?)\s*)?"
     r"/\s*"
     r"(?:(?P<temperature>\d+)\s*°\s*C|(?P<varoma>Varoma))?"
     # The separator between temperature/varoma and reverse is independent
@@ -81,11 +81,15 @@ _TTS_PATTERN = re.compile(
     # reverse-blade token. Modelling the slash as its own optional segment
     # (rather than wired into the reverse group) lets both forms match.
     r"\s*/?\s*"
-    r"(?:\b(?P<reverse>Linkslauf|sens\s+inverse|reverse|counter[-\s]?clockwise|anticlockwise)\b)?"
+    r"(?:\b(?P<reverse>Linkslauf|sens\s+inverse|reverse|counter[-\s]?clockwise|anticlockwise)\b"
+    r"|(?P<reverse_glyph>\ue003|↺))?"
     r"\s*/?\s*"
     r"(?:"
     # Canonical "Stufe N" / "speed N" with numeric or soft token.
-    r"\b(?:Stufe|speed|level)\b\s*(?P<speed>\d+(?:[.,]\d+)?|sanft\b|soft\b)"
+    r"\b(?:Stufe|speed|level)\b\s*(?P<speed>\d+(?:[.,]\d+)?|sanft\b|soft\b|Sanftrühren\b)"
+    r"|"
+    # Editor glyph form "Stufe \ue002" (soft stir).
+    r"\b(?:Stufe|speed|level)\b\s*(?P<soft_glyph>\ue002)"
     r"|"
     # German compound shorthand that already carries the "soft" meaning.
     r"\b(?P<soft_compound>Sanftrührstufe)\b"
@@ -101,11 +105,11 @@ _TTS_PATTERN = re.compile(
     # ``/Stufe 1/Linkslauf`` (frequent in modern TM7 recipes) appear. We
     # try a trailing slot too so the span and direction are preserved
     # either way.
-    r"(?:\s*/?\s*\b(?P<reverse_after>Linkslauf|sens\s+inverse|reverse|counter[-\s]?clockwise|anticlockwise)\b)?",
+    r"(?:\s*/?\s*(?:\b(?P<reverse_after>Linkslauf|sens\s+inverse|reverse|counter[-\s]?clockwise|anticlockwise)\b|(?P<reverse_after_glyph>\ue003|↺)))?",
     re.IGNORECASE,
 )
 
-_SOFT_SPEED_TOKENS = frozenset({"sanft", "soft"})
+_SOFT_SPEED_TOKENS = frozenset({"sanft", "soft", "sanftrühren"})
 _SOFT_SPEED = "soft"
 _BROWN_SPEED = "anbrat"
 
@@ -330,11 +334,17 @@ class TtsStrategy:
             speed = _resolve_speed(
                 match.group("speed"),
                 match.group("soft_compound"),
+                match.group("soft_glyph"),
                 match.group("brown_compound"),
             )
             offset = match.start()
             length = match.end() - match.start()
-            reverse_matched = bool(match.group("reverse") or match.group("reverse_after"))
+            reverse_matched = bool(
+                match.group("reverse")
+                or match.group("reverse_glyph")
+                or match.group("reverse_after")
+                or match.group("reverse_after_glyph")
+            )
             varoma = bool(match.group("varoma"))
             if varoma and not varoma_is_temperature(self._variant):
                 # Steaming.direction is required (defaults to CW). Linkslauf
@@ -401,7 +411,7 @@ class DoughStrategy:
 
 
 _TITLE_ALIASES: dict[ModeName, tuple[str, ...]] = {
-    ModeName.DOUGH: ("Teig kneten", "Teigmodus", "Kneten", "Dough", "Knead"),
+    ModeName.DOUGH: ("Teig kneten", "Teigstufe", "Teigmodus", "Kneten", "Dough", "Knead"),
     ModeName.TURBO: ("Turbo",),
     ModeName.BLEND: ("Pürieren", "Blend"),
     ModeName.WARM_UP: ("Erwärmen", "Warm up", "Warm-up"),
@@ -412,54 +422,88 @@ _TITLE_ALIASES: dict[ModeName, tuple[str, ...]] = {
 _TITLE_TO_MODE = {
     title.casefold(): mode for mode, titles in _TITLE_ALIASES.items() for title in titles
 }
-_TOKEN_PATTERNS: dict[str, re.Pattern[str]] = {
-    "time": re.compile(
+_MODE_GLYPH_CHARS = "\ue001\ue00b\ue01e\ue019\ue00d\ue008\ue026"
+
+_BASE_TOKEN_PATTERNS: dict[str, str] = {
+    "time": (
         r"(?:(?P<minutes>\d+)\s*(?:Min\.?|minutes?|minuten?)"
         r"(?:\s*(?P<seconds>\d+)\s*(?:Sek\.?|seconds?|sekunden?))?"
-        r"|(?P<only_seconds>\d+(?:[.,]5)?)\s*(?:Sek\.?|sec\.?|seconds?|sekunden?))",
-        re.IGNORECASE,
+        r"|(?P<only_seconds>\d+(?:[.,]5)?)\s*(?:Sek\.?|sec\.?|seconds?|sekunden?))"
     ),
-    "temperature": re.compile(r"(?P<temperature>\d{2,3})\s*°\s*C", re.IGNORECASE),
-    "speed": re.compile(
-        r"(?:(?:Stufe|speed|level)\s*(?P<speed>\d+(?:[.,]5)?|sanft|soft)|(?P<soft>Sanftrührstufe))",
-        re.IGNORECASE,
+    "temperature": r"(?P<temperature>\d{2,3})\s*°\s*C",
+    "speed": (
+        r"(?:(?:Stufe|speed|level)\s*(?P<speed>\d+(?:[.,]5)?|sanft|soft|Sanftrühren|\ue002)"
+        r"|(?P<soft>Sanftrührstufe))"
     ),
-    "reverse": re.compile(
-        r"Linkslauf|sens\s+inverse|reverse|counter[-\s]?clockwise|anticlockwise", re.IGNORECASE
-    ),
-    "pulses": re.compile(r"(?P<pulses>\d+)\s*(?:x|\u00d7|-?mal|times)", re.IGNORECASE),
-    "accessory": re.compile(
-        r"(?:im\s+|in\s+the\s+)?(?P<accessory>Varoma|Gareinsatz|simmering\s+basket|beidem|both)",
-        re.IGNORECASE,
-    ),
-    "power": re.compile(r"(?P<power>Leicht|Intensiv|Gentle|Intense)", re.IGNORECASE),
+    "reverse": r"Linkslauf|sens\s+inverse|reverse|counter[-\s]?clockwise|anticlockwise|\ue003|↺",
+    "pulses": r"(?P<pulses>\d+)\s*(?:x|\u00d7|-?mal|times)",
 }
-_TOKEN_ALTERNATION = "|".join(
-    re.sub(r"\(\?P<\w+>", "(?:", pattern.pattern) for pattern in _TOKEN_PATTERNS.values()
-)
+
+_BUILTIN_ACCESSORIES: dict[str, SteamingAccessory] = {
+    "varoma": SteamingAccessory.VAROMA,
+    "im varoma": SteamingAccessory.VAROMA,
+    "in the varoma": SteamingAccessory.VAROMA,
+    "gareinsatz": SteamingAccessory.SIMMERING_BASKET,
+    "im gareinsatz": SteamingAccessory.SIMMERING_BASKET,
+    "simmeringbasket": SteamingAccessory.SIMMERING_BASKET,
+    "simmering basket": SteamingAccessory.SIMMERING_BASKET,
+    "in the simmering basket": SteamingAccessory.SIMMERING_BASKET,
+    "beidem": SteamingAccessory.VAROMA_AND_SIMMERING_BASKET,
+    "in beidem": SteamingAccessory.VAROMA_AND_SIMMERING_BASKET,
+    "varomaandsimmeringbasket": SteamingAccessory.VAROMA_AND_SIMMERING_BASKET,
+    "both": SteamingAccessory.VAROMA_AND_SIMMERING_BASKET,
+    "in both": SteamingAccessory.VAROMA_AND_SIMMERING_BASKET,
+}
+_BUILTIN_POWERS: dict[str, BrowningPower] = {
+    "leicht": BrowningPower.GENTLE,
+    "gentle": BrowningPower.GENTLE,
+    "intensiv": BrowningPower.INTENSE,
+    "intense": BrowningPower.INTENSE,
+}
+_DEFAULT_BROWNING_SECONDS = 600
 
 
-@lru_cache(maxsize=8)
-def _title_mode_pattern(titles: tuple[str, ...]) -> re.Pattern[str]:
-    alternation = "|".join(
-        re.escape(title).replace(r"\ ", r"\s+") for title in sorted(titles, key=len, reverse=True)
+def _alternation(words: Iterable[str]) -> str:
+    return "|".join(
+        re.escape(word).replace(r"\ ", r"\s+")
+        for word in sorted(set(words), key=len, reverse=True)
+        if word
     )
-    return re.compile(
-        rf"(?P<open>\[\s*)?(?<![\w-])(?P<title>{alternation})(?![\w-])"
-        rf"(?P<params>(?:\s*/\s*(?:{_TOKEN_ALTERNATION}))*)"
+
+
+@lru_cache(maxsize=16)
+def _compiled_mode_patterns(
+    titles: tuple[str, ...],
+    accessory_words: tuple[str, ...],
+    power_words: tuple[str, ...],
+) -> tuple[re.Pattern[str], dict[str, re.Pattern[str]]]:
+    token_strings = dict(_BASE_TOKEN_PATTERNS)
+    if accessory_words:
+        token_strings["accessory"] = rf"(?P<accessory>{_alternation(accessory_words)})"
+    if power_words:
+        token_strings["power"] = rf"(?P<power>{_alternation(power_words)})"
+    compiled_tokens = {
+        kind: re.compile(pattern, re.IGNORECASE) for kind, pattern in token_strings.items()
+    }
+    token_alternation = "|".join(
+        re.sub(r"\(\?P<\w+>", "(?:", pattern) for pattern in token_strings.values()
+    )
+    main_pattern = re.compile(
+        rf"(?P<open>\[\s*)?(?<![\w-])(?P<title>{_alternation(titles)})(?![\w-])"
+        rf"(?P<glyph>\s*[{_MODE_GLYPH_CHARS}])?"
+        rf"(?P<params>(?:\s*/\s*(?:{token_alternation}))*)"
         r"(?(open)\s*\])",
         re.IGNORECASE,
     )
+    return main_pattern, compiled_tokens
 
 
-_ACCESSORIES = {
-    "varoma": SteamingAccessory.VAROMA,
-    "gareinsatz": SteamingAccessory.SIMMERING_BASKET,
-    "simmering basket": SteamingAccessory.SIMMERING_BASKET,
-    "beidem": SteamingAccessory.VAROMA_AND_SIMMERING_BASKET,
-    "both": SteamingAccessory.VAROMA_AND_SIMMERING_BASKET,
-}
-_DEFAULT_BROWNING_SECONDS = 600
+@dataclass(frozen=True)
+class _RejectedSpan:
+    offset: int
+    length: int
+    reason: str
+    is_mode: bool = False
 
 
 class TitleModeStrategy:
@@ -468,53 +512,112 @@ class TitleModeStrategy:
     ``Teig kneten/2 Min.``, ``Turbo/0,5 Sek.`` (TM7 also ``Turbo/1 Sek./3x``),
     ``Pürieren/1 Min./Stufe 8``, ``Erwärmen/65°C/Stufe 1``,
     ``Dampfgaren/20 Min./Stufe 1/im Varoma`` and ``Anbraten/10 Min./160°C/Leicht``,
-    plus English names. A name without values is only a mode when it is
-    bracketed (``[Reis kochen]``), so prose like "den Reis kochen" stays text.
-    Missing required values (a blend without speed) yield no annotation;
-    values outside the editor's limits are rejected by the inferrer.
-    ``extra_titles`` adds the platform's own (localised) mode names.
+    plus English names and editor-formatted glyphs. A name without values is only
+    a mode when it is bracketed (``[Reis kochen]``) or carries a mode glyph, so
+    prose like "den Reis kochen" stays text. ``extra_titles``, ``extra_accessories``
+    and ``extra_powers`` add the platform's own localised names from the live catalog.
     """
 
-    def __init__(self, extra_titles: Mapping[str, ModeName] | None = None) -> None:
+    def __init__(
+        self,
+        extra_titles: Mapping[str, ModeName] | None = None,
+        extra_accessories: Mapping[str, str] | None = None,
+        extra_powers: Mapping[str, str] | None = None,
+    ) -> None:
         self._titles = {
             **_TITLE_TO_MODE,
             **{title.casefold(): mode for title, mode in (extra_titles or {}).items()},
         }
-        self._pattern = _title_mode_pattern(tuple(sorted(self._titles)))
+        self._accessories = dict(_BUILTIN_ACCESSORIES)
+        for key, title in (extra_accessories or {}).items():
+            try:
+                enum_val = SteamingAccessory(key)
+            except ValueError:
+                continue
+            self._accessories[key.casefold()] = enum_val
+            if title.strip():
+                self._accessories[re.sub(r"\s+", " ", title.strip()).casefold()] = enum_val
+        self._powers = dict(_BUILTIN_POWERS)
+        for key, title in (extra_powers or {}).items():
+            try:
+                power_val = BrowningPower(key)
+            except ValueError:
+                continue
+            self._powers[key.casefold()] = power_val
+            if title.strip():
+                self._powers[re.sub(r"\s+", " ", title.strip()).casefold()] = power_val
+
+        self._pattern, self._token_patterns = _compiled_mode_patterns(
+            tuple(sorted(self._titles)),
+            tuple(sorted(self._accessories)),
+            tuple(sorted(self._powers)),
+        )
 
     def detect(self, text: str, ingredients: Sequence[str]) -> list[StepAnnotation]:
+        return self.detect_checked(text, ingredients)[0]
+
+    def detect_checked(
+        self, text: str, ingredients: Sequence[str]
+    ) -> tuple[list[StepAnnotation], list[_RejectedSpan]]:
         del ingredients
         annotations: list[StepAnnotation] = []
+        rejected: list[_RejectedSpan] = []
         for match in self._pattern.finditer(text):
             params = match.group("params")
-            if not params and not match.group("open"):
+            if not params and not match.group("open") and not match.group("glyph"):
                 continue
-            mode = self._titles[re.sub(r"\s+", " ", match.group("title")).casefold()]
-            values = _parse_mode_values(params)
-            if values is None:
+            raw_title = match.group("title")
+            mode = self._titles[re.sub(r"\s+", " ", raw_title).casefold()]
+            values = _parse_mode_values(params, self._token_patterns)
+            if isinstance(values, str):
+                rejected.append(
+                    _RejectedSpan(
+                        offset=match.start(),
+                        length=match.end() - match.start(),
+                        reason=values,
+                        is_mode=True,
+                    )
+                )
                 continue
-            annotation = _mode_annotation(
-                mode, values, offset=match.start(), length=match.end() - match.start()
+            built = _mode_annotation(
+                mode,
+                raw_title,
+                values,
+                offset=match.start(),
+                length=match.end() - match.start(),
+                accessories=self._accessories,
+                powers=self._powers,
             )
-            if annotation is not None:
-                annotations.append(annotation)
-        return annotations
+            if isinstance(built, str):
+                rejected.append(
+                    _RejectedSpan(
+                        offset=match.start(),
+                        length=match.end() - match.start(),
+                        reason=built,
+                        is_mode=True,
+                    )
+                )
+                continue
+            annotations.append(built)
+        return annotations, rejected
 
 
-def _parse_mode_values(params: str) -> dict[str, re.Match[str]] | None:
+def _parse_mode_values(
+    params: str, token_patterns: Mapping[str, re.Pattern[str]]
+) -> dict[str, re.Match[str]] | str:
     found: dict[str, re.Match[str]] = {}
     for piece in (part.strip() for part in params.split("/")):
         if not piece:
             continue
-        for kind, pattern in _TOKEN_PATTERNS.items():
+        for kind, pattern in token_patterns.items():
             match = pattern.fullmatch(piece)
             if match is not None:
                 if kind in found:
-                    return None
+                    return f"{piece!r} is given twice"
                 found[kind] = match
                 break
         else:
-            return None
+            return f"{piece!r} is not understood"
     return found
 
 
@@ -527,14 +630,48 @@ def _token_seconds(match: re.Match[str]) -> float:
 
 def _token_speed(match: re.Match[str]) -> str:
     speed = match.group("speed")
-    if speed is None or speed.lower() in _SOFT_SPEED_TOKENS:
+    if speed is None or speed == "\ue002" or speed.lower() in _SOFT_SPEED_TOKENS:
         return _SOFT_SPEED
     return speed.replace(",", ".").removesuffix(".0")
 
 
+_MODE_ALLOWED_PARAMS: dict[ModeName, frozenset[str]] = {
+    ModeName.DOUGH: frozenset({"time"}),
+    ModeName.TURBO: frozenset({"time", "pulses"}),
+    ModeName.BLEND: frozenset({"time", "speed"}),
+    ModeName.WARM_UP: frozenset({"temperature", "speed"}),
+    ModeName.RICE_COOKER: frozenset(),
+    ModeName.STEAMING: frozenset({"time", "speed", "reverse", "accessory"}),
+    ModeName.BROWNING: frozenset({"time", "temperature", "power"}),
+}
+
+_MODE_REQUIRED_PARAMS: dict[ModeName, frozenset[str]] = {
+    ModeName.DOUGH: frozenset({"time"}),
+    ModeName.TURBO: frozenset({"time"}),
+    ModeName.BLEND: frozenset({"time", "speed"}),
+    ModeName.WARM_UP: frozenset({"temperature"}),
+    ModeName.RICE_COOKER: frozenset(),
+    ModeName.STEAMING: frozenset({"time", "speed"}),
+    ModeName.BROWNING: frozenset({"temperature"}),
+}
+
+
 def _mode_annotation(
-    mode: ModeName, values: dict[str, re.Match[str]], offset: int, length: int
-) -> StepAnnotation | None:
+    mode: ModeName,
+    title: str,
+    values: dict[str, re.Match[str]],
+    offset: int,
+    length: int,
+    accessories: Mapping[str, SteamingAccessory],
+    powers: Mapping[str, BrowningPower],
+) -> StepAnnotation | str:
+    not_allowed = sorted(kind for kind in values if kind not in _MODE_ALLOWED_PARAMS[mode])
+    if not_allowed:
+        return f"{title!r} takes no {' or '.join(not_allowed)}"
+    missing = sorted(kind for kind in _MODE_REQUIRED_PARAMS[mode] if kind not in values)
+    if missing:
+        return f"{title!r} needs {' and '.join(missing)}"
+
     time = _token_seconds(values["time"]) if "time" in values else None
     speed = _token_speed(values["speed"]) if "speed" in values else None
     temperature = (
@@ -542,31 +679,32 @@ def _mode_annotation(
         if "temperature" in values
         else None
     )
-    allowed: dict[ModeName, frozenset[str]] = {
-        ModeName.DOUGH: frozenset({"time"}),
-        ModeName.TURBO: frozenset({"time", "pulses"}),
-        ModeName.BLEND: frozenset({"time", "speed"}),
-        ModeName.WARM_UP: frozenset({"temperature", "speed"}),
-        ModeName.RICE_COOKER: frozenset(),
-        ModeName.STEAMING: frozenset({"time", "speed", "reverse", "accessory"}),
-        ModeName.BROWNING: frozenset({"time", "temperature", "power"}),
-    }
-    if not set(values) <= allowed[mode]:
-        return None
-    if mode is ModeName.DOUGH and time is not None and time.is_integer():
+
+    if mode is ModeName.DOUGH:
+        assert time is not None
+        if not time.is_integer() or time <= 0:
+            return f"{title!r} time must be whole seconds"
         return DoughModeAnnotation(data=DoughModeData(time=int(time)), offset=offset, length=length)
-    if mode is ModeName.TURBO and time is not None:
+    if mode is ModeName.TURBO:
+        assert time is not None
+        if time <= 0:
+            return f"{title!r} time must be positive"
         pulses = values["pulses"].group("pulses") if "pulses" in values else None
         return TurboModeAnnotation(
             data=TurboModeData(time=time, pulseCount=int(pulses) if pulses else None),
             offset=offset,
             length=length,
         )
-    if mode is ModeName.BLEND and time is not None and speed is not None and time.is_integer():
+    if mode is ModeName.BLEND:
+        assert time is not None
+        assert speed is not None
+        if not time.is_integer() or time <= 0:
+            return f"{title!r} time must be whole seconds"
         return BlendModeAnnotation(
             data=BlendModeData(speed=speed, time=int(time)), offset=offset, length=length
         )
-    if mode is ModeName.WARM_UP and temperature is not None:
+    if mode is ModeName.WARM_UP:
+        assert temperature is not None
         return WarmUpModeAnnotation(
             data=WarmUpModeData(speed=speed or _SOFT_SPEED, temperature=temperature),
             offset=offset,
@@ -574,8 +712,13 @@ def _mode_annotation(
         )
     if mode is ModeName.RICE_COOKER:
         return RiceCookerModeAnnotation(offset=offset, length=length)
-    if mode is ModeName.STEAMING and time is not None and speed is not None and time.is_integer():
-        accessory = values["accessory"].group("accessory") if "accessory" in values else "varoma"
+    if mode is ModeName.STEAMING:
+        assert time is not None
+        assert speed is not None
+        if not time.is_integer() or time <= 0:
+            return f"{title!r} time must be whole seconds"
+        raw_acc = values["accessory"].group("accessory") if "accessory" in values else "varoma"
+        acc_key = re.sub(r"\s+", " ", raw_acc).casefold()
         return SteamingModeAnnotation(
             data=SteamingModeData(
                 time=int(time),
@@ -585,80 +728,101 @@ def _mode_annotation(
                     if "reverse" in values
                     else MixDirection.CLOCKWISE
                 ),
-                accessory=_ACCESSORIES[re.sub(r"\s+", " ", accessory).casefold()],
+                accessory=accessories[acc_key],
             ),
             offset=offset,
             length=length,
         )
-    if mode is ModeName.BROWNING and temperature is not None:
-        power = values["power"].group("power") if "power" in values else "Gentle"
-        if time is not None and not time.is_integer():
-            return None
+    if mode is ModeName.BROWNING:
+        assert temperature is not None
+        if time is not None and (not time.is_integer() or time <= 0):
+            return f"{title!r} time must be whole seconds"
+        raw_power = values["power"].group("power") if "power" in values else "Gentle"
+        power_key = re.sub(r"\s+", " ", raw_power).casefold()
         return BrowningModeAnnotation(
             data=BrowningModeData(
                 time=int(time) if time is not None else _DEFAULT_BROWNING_SECONDS,
                 temperature=temperature,
-                power=_browning_power(power),
+                power=powers.get(power_key, _browning_power(raw_power)),
             ),
             offset=offset,
             length=length,
         )
-    return None
+    return f"unsupported mode {mode!r}"
+
+
+def _is_standalone_span(text: str, start: int, end: int) -> bool:
+    """True if ``text[start:end]`` does not start or end inside a word or number."""
+    inner = text[start:end]
+    if not inner:
+        return False
+    if start > 0 and inner[0].isalnum() and text[start - 1].isalnum():
+        return False
+    return not (end < len(text) and inner[-1].isalnum() and text[end].isalnum())
 
 
 class IngredientStrategy:
     """Annotates ingredient-list mentions inside step text.
 
-    For each ingredient line the strategy extracts one or more candidate
-    heads (the primary head from quantity/unit/parenthesis stripping, plus
-    a shorter secondary head when the primary ends with a portion word
-    like ``Spargel`` + ``stücke``). Each head is matched in the step text
-    with a length-gated pattern:
+    First links verbatim standalone occurrences of each ingredient line (longest
+    first, matching the Cookidoo editor exactly). For any remaining mentions,
+    extracts candidate noun heads (stripping quantity/unit/parentheses plus
+    portion-word and adjective-noun secondary heads) with length-gated matching
+    and optional inline quantity absorption.
 
-    - **≥ 5 characters**: compound-prefix tolerant. ``Petersilie`` matches
-      inside ``Petersilienblättchen``; ``Zwiebel`` matches ``Zwiebeln``.
-      The annotated span covers the **whole** compound.
-    - **3-4 characters**: only known German noun inflection endings are
-      accepted (``Salz`` → ``Salzen``). Compound matching is disabled to
-      avoid false positives on shared stems (``Reis`` → ``Reisebus``).
-    - **≤ 2 characters**: exact match only. Very short heads (``Ei``,
-      ``Öl``) would otherwise collide with unrelated function words.
-
-    Each match also pulls in any ``<quantity> [<unit>]`` prefix that
-    immediately precedes the head in the step text — so the annotated
-    span becomes ``"20 g Haselnüsse"`` (not just ``"Haselnüsse"``) when
-    the measurement is repeated inline. When no measurement precedes the
-    noun, only the noun is highlighted.
-
-    The leading word boundary is always strict: a head never matches as
-    the *suffix* of a compound (``Öl`` does not match inside ``Olivenöl``
-    — that would refer to a different ingredient).
-
-    The ``description`` of the emitted annotation is the **full canonical
-    ingredient line**, not the matched substring — the platform expects the
-    canonical entry there so the app can resolve quantities.
+    The ``description`` of the emitted annotation is always the **full canonical
+    ingredient line**, not the matched substring.
     """
 
     def detect(self, text: str, ingredients: Sequence[str]) -> list[StepAnnotation]:
         annotations: list[StepAnnotation] = []
+        verbatim_taken: list[tuple[int, int]] = []
+
+        # Pass 1: verbatim standalone matches (longest ingredient wins overlaps).
+        for ingredient in sorted({i for i in ingredients if i.strip()}, key=len, reverse=True):
+            position = 0
+            while (start := text.find(ingredient, position)) != -1:
+                end = start + len(ingredient)
+                position = start + 1
+                if not _is_standalone_span(text, start, end):
+                    continue
+                if any(
+                    start < taken_end and end > taken_start
+                    for taken_start, taken_end in verbatim_taken
+                ):
+                    continue
+                verbatim_taken.append((start, end))
+                annotations.append(
+                    IngredientAnnotation(
+                        data=IngredientAnnotationData(description=ingredient),
+                        offset=start,
+                        length=len(ingredient),
+                    )
+                )
+                position = end
+
+        # Pass 2: head-noun & compound-prefix fallback for mentions not already
+        # covered by a verbatim span.
         for ingredient in ingredients:
-            # Per-ingredient dedupe: a primary and a secondary head can match
-            # the very same span in step text (e.g. both ``Spargelstücke`` and
-            # ``Spargel`` resolve to ``Spargelstücke``); only emit one
-            # annotation in that case.
             seen_spans: set[tuple[int, int]] = set()
             for head in _extract_ingredient_heads(ingredient):
                 pattern = re.compile(_ingredient_match_pattern(head), re.IGNORECASE)
                 for match in pattern.finditer(text):
-                    span = (match.start(), match.end() - match.start())
+                    start, end = match.start(), match.end()
+                    if any(
+                        start < taken_end and end > taken_start
+                        for taken_start, taken_end in verbatim_taken
+                    ):
+                        continue
+                    span = (start, end - start)
                     if span in seen_spans:
                         continue
                     seen_spans.add(span)
                     annotations.append(
                         IngredientAnnotation(
                             data=IngredientAnnotationData(description=ingredient),
-                            offset=match.start(),
-                            length=match.end() - match.start(),
+                            offset=start,
+                            length=end - start,
                         )
                     )
         return annotations
@@ -680,9 +844,11 @@ class AnnotationInferrer:
         strategies: tuple[AnnotationStrategy, ...] | None = None,
         variant: EditorVariant = EditorVariant.TM7,
         offered: frozenset[ModeName] | None = None,
+        catalog: ModeCatalog | None = None,
     ) -> None:
         self._variant = variant
         self._offered = offered
+        self._catalog = catalog
         self._strategies = strategies if strategies is not None else default_strategies(variant)
 
     @classmethod
@@ -691,15 +857,26 @@ class AnnotationInferrer:
     ) -> AnnotationInferrer:
         """Inferrer for a recipe with these ``tools``, following its editor variant.
 
-        With a ``catalog`` the platform's own mode names are recognised too, and
-        modes the platform no longer offers are rejected.
+        With a ``catalog`` the platform's own mode names, accessories and
+        browning powers are recognised too, and modes the platform no longer
+        offers are rejected.
         """
         variant = editor_variant(tools)
         if catalog is None:
             return cls(default_strategies(variant), variant)
         known = {mode.value for mode in ModeName}
         titles = {m.title: ModeName(m.name) for m in catalog.modes if m.name in known}
-        return cls(default_strategies(variant, titles), variant, offered=frozenset(titles.values()))
+        return cls(
+            default_strategies(
+                variant,
+                extra_titles=titles,
+                extra_accessories=catalog.steaming_accessories,
+                extra_powers=catalog.browning_powers,
+            ),
+            variant,
+            offered=frozenset(titles.values()),
+            catalog=catalog,
+        )
 
     def infer(self, text: str, ingredients: Sequence[str]) -> list[StepAnnotation]:
         return self.infer_checked(text, ingredients)[0]
@@ -709,28 +886,41 @@ class AnnotationInferrer:
     ) -> tuple[list[StepAnnotation], list[RejectedAnnotation]]:
         """Return the usable annotations and the recognised settings that were dropped."""
         candidates: list[StepAnnotation] = []
-        invalid: list[tuple[StepAnnotation, str]] = []
+        invalid: list[_RejectedSpan] = []
         for strategy in self._strategies:
-            for annotation in strategy.detect(text, ingredients):
+            if isinstance(strategy, TitleModeStrategy):
+                detected, strategy_rejected = strategy.detect_checked(text, ingredients)
+                invalid.extend(strategy_rejected)
+            else:
+                detected = strategy.detect(text, ingredients)
+            for annotation in detected:
                 problem = self._problem(annotation)
                 if problem is None:
                     candidates.append(annotation)
                 else:
-                    invalid.append((annotation, problem))
+                    invalid.append(
+                        _RejectedSpan(
+                            offset=annotation.offset,
+                            length=annotation.length,
+                            reason=problem,
+                            is_mode=annotation.type == StepAnnotationType.MODE,
+                        )
+                    )
         # A mode the editor cannot produce must not leave its inner time/speed
-        # behind as a TTS ("Dampfgaren/20 Min./Stufe 1" on a TM6 recipe).
-        rejected_modes = [a for a, _ in invalid if a.type == StepAnnotationType.MODE]
+        # behind as a TTS ("Dampfgaren/20 Min./Stufe 1" on a TM6 recipe, or
+        # "Teig kneten/2 Min./Stufe 3").
+        rejected_modes = [span for span in invalid if span.is_mode]
         candidates = [
             a
             for a in candidates
             if a.type == StepAnnotationType.INGREDIENT
-            or not any(_overlaps(a, mode) for mode in rejected_modes)
+            or not any(_overlaps_span(a, span) for span in rejected_modes)
         ]
         accepted = _drop_overlaps(candidates)
         rejected = [
-            RejectedAnnotation(text[a.offset : a.offset + a.length], problem)
-            for a, problem in invalid
-            if not any(_overlaps(a, other) for other in accepted)
+            RejectedAnnotation(text[span.offset : span.offset + span.length], span.reason)
+            for span in invalid
+            if not any(_overlaps_span(other, span) for other in accepted)
         ]
         return accepted, rejected
 
@@ -738,12 +928,14 @@ class AnnotationInferrer:
         mode = getattr(annotation, "name", None)
         if self._offered is not None and isinstance(mode, ModeName) and mode not in self._offered:
             return f"the platform no longer offers the {mode} mode"
-        return annotation_problem(annotation, self._variant)
+        return annotation_problem(annotation, self._variant, self._catalog)
 
 
 def default_strategies(
     variant: EditorVariant = EditorVariant.TM7,
     extra_titles: Mapping[str, ModeName] | None = None,
+    extra_accessories: Mapping[str, str] | None = None,
+    extra_powers: Mapping[str, str] | None = None,
 ) -> tuple[AnnotationStrategy, ...]:
     """Return the default strategy set for an editor variant.
 
@@ -758,7 +950,7 @@ def default_strategies(
         else (DoughStrategy(),)
     )
     return (
-        TitleModeStrategy(extra_titles),
+        TitleModeStrategy(extra_titles, extra_accessories, extra_powers),
         *mode_strategies,
         IngredientStrategy(),
         TtsStrategy(variant),
@@ -888,23 +1080,29 @@ def _strip_leading_token(text: str, allowlist: frozenset[str]) -> str:
 
 
 def _resolve_speed(
-    numeric: str | None, soft_compound: str | None, brown_compound: str | None
+    numeric: str | None,
+    soft_compound: str | None,
+    soft_glyph: str | None,
+    brown_compound: str | None,
 ) -> str:
-    if soft_compound is not None:
+    if soft_compound is not None or soft_glyph is not None:
         return _SOFT_SPEED
     if brown_compound is not None:
         return _BROWN_SPEED
-    assert numeric is not None, "regex guarantees one of the three speed groups matches"
-    return _SOFT_SPEED if numeric.lower() in _SOFT_SPEED_TOKENS else numeric
+    assert numeric is not None, "regex guarantees one of the speed groups matches"
+    if numeric.lower() in _SOFT_SPEED_TOKENS:
+        return _SOFT_SPEED
+    return numeric.replace(",", ".").removesuffix(".0")
 
 
 def _browning_power(raw: str) -> BrowningPower:
     return BrowningPower.INTENSE if raw.lower() in {"intensiv", "intense"} else BrowningPower.GENTLE
 
 
-def _overlaps(first: StepAnnotation, second: StepAnnotation) -> bool:
+def _overlaps_span(annotation: StepAnnotation, span: _RejectedSpan) -> bool:
     return (
-        first.offset < second.offset + second.length and second.offset < first.offset + first.length
+        annotation.offset < span.offset + span.length
+        and span.offset < annotation.offset + annotation.length
     )
 
 

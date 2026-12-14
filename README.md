@@ -1,6 +1,7 @@
 # Cookidough MCP Server
 
-[![CI](https://github.com/Poket-Jony/cookidough-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Poket-Jony/cookidough-mcp/actions/workflows/ci.yml)
+[![CI](https://github.com/tobilektri/cookidough-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/tobilektri/cookidough-mcp/actions/workflows/ci.yml)
+[![Docker](https://github.com/tobilektri/cookidough-mcp/actions/workflows/docker.yml/badge.svg)](https://github.com/tobilektri/cookidough-mcp/actions/workflows/docker.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14-blue.svg)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-2.x-8A2BE2.svg)](https://modelcontextprotocol.io)
@@ -10,7 +11,7 @@ Thermomix® [Cookidoo®](https://cookidoo.de) platform. Plug it into Claude Desk
 Claude Code or any other MCP-aware client and let your LLM search
 recipes, manage shopping lists and meal plans, and upload custom recipes.
 
-<!-- mcp-name: io.github.Poket-Jony/cookidough-mcp -->
+<!-- mcp-name: io.github.tobilektri/cookidough-mcp -->
 
 > **Unofficial project.** This is an independent, community-built MCP server.
 > It is **not** developed, sponsored, endorsed, or affiliated with Vorwerk,
@@ -18,15 +19,18 @@ recipes, manage shopping lists and meal plans, and upload custom recipes.
 > purely to identify the third-party service this software talks to. See
 > [Disclaimer & trademarks](#disclaimer--trademarks) for details.
 
-- 43 MCP tools across 7 domains (auth, recipes, collections, shopping,
-  calendar, discovery, interactions), plus 4 MCP resources and 2 prompts
-- Dual transport: stdio (default) and streamable HTTP
-- Recipe quality gate that blocks low-quality custom recipe uploads
-- Guided-cooking annotations (TTS time/speed spans, INGREDIENT spans) —
-  delivered explicitly by the LLM or inferred server-side from plain text
+- 44 MCP tools across 7 domains (auth, recipes, collections, shopping,
+  calendar, discovery, interactions), plus 4 MCP resources and 3 prompts
+- Dual transport: stdio (default) and streamable HTTP (incl. ready-to-run
+  multi-arch GHCR Docker image)
+- Recipe quality gate with live annotation preview that blocks low-quality
+  custom recipe uploads
+- Guided-cooking annotations (`TTS`, `INGREDIENT`, all seven `MODE` variants)
+  — delivered explicitly by the LLM or inferred server-side and rendered in
+  canonical Cookidoo editor format with icon glyphs
 - Web recipe import via [`recipe-scrapers`](https://github.com/hhursev/recipe-scrapers)
   (200+ supported sites)
-- Filtered search of the recipe catalogue (time, difficulty,
+- Filtered, paginated search of the recipe catalogue (time, difficulty,
   ingredients, rating, device model, …)
 - Ingredient-based recipe suggestions — library-wide or scoped to the
   user's own collections
@@ -163,7 +167,7 @@ below.
 ## Quickstart
 
 ```bash
-git clone https://github.com/Poket-Jony/cookidough-mcp.git
+git clone https://github.com/tobilektri/cookidough-mcp.git
 cd cookidough-mcp
 cp .env.example .env          # fill in COOKIDOUGH_EMAIL / COOKIDOUGH_PASSWORD
 ./run.sh
@@ -327,14 +331,15 @@ Lookup of any catalogue recipe plus the full custom-recipe workflow
 | Tool                        | Purpose                                                                                                                                                                                                                                                                  |
 |-----------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `get_recipe_details`        | Full details of up to 20 catalogue recipes per call (`recipe_ids`, per-ID error entries), incl. cooking steps, categories, collections and nutrition; `include_interactions=true` adds own/community rating + personal note, `include_images=true` adds all recipe photos |
-| `get_custom_recipe_details` | Full details of one of your own custom recipes by ID                                                                                                                                                                                                                     |
-| `get_thermomix_modes`       | Appliance modes usable for the given `tools` (TM6/TM7 editor), read live from the platform's recipe editor, with how to write each in step text and its allowed values                                                                                                   |
+| `get_custom_recipe_details` | Full details of one of your own custom recipes by ID (including `hints` and `tools`)                                                                                                                                                                                     |
+| `get_thermomix_modes`       | Appliance modes and TTS rules usable for the given `tools` (TM6/TM7 editor), read live from the platform's recipe editor, with how to write each in step text and its allowed values                                                                                     |
 | `generate_recipe_structure` | Build a validated custom-recipe draft (steps accept plain strings or structured `RecipeStep`s — see [Guided-cooking annotations](#guided-cooking-annotations))                                                                                                           |
-| `validate_recipe_quality`   | Score a draft against the recipe quality bar without uploading                                                                                                                                                                                                 |
+| `validate_recipe_quality`   | Score a draft against the quality bar (using the live mode catalog) and return `annotations_preview` without uploading                                                                                                                                                   |
 | `upload_custom_recipe`      | Upload a draft (rolls back on failure, blocked by [Quality gate](#quality-gate)); pass `recipe_id` to overwrite an existing custom recipe (full replace)                                                                                                                 |
-| `list_custom_recipes`       | List all custom recipes you own                                                                                                                                                                                                                                          |
+| `update_custom_recipe_steps`| Replace **only** the steps of an existing custom recipe (partial PATCH), keeping name, ingredients, times, servings, hints and photo intact                                                                                                                              |
+| `list_custom_recipes`       | List all custom recipes you own (with `tools`, total time and servings)                                                                                                                                                                                                  |
 | `delete_custom_recipe`      | Delete one of your custom recipes by ID                                                                                                                                                                                                                                  |
-| `clone_recipe_as_custom`    | Copy a catalogue recipe into your custom recipes at a chosen serving size                                                                                                                                                                                                 |
+| `clone_recipe_as_custom`    | Copy a catalogue recipe into your custom recipes at a chosen serving size                                                                                                                                                                                                |
 | `import_web_recipe`         | Scrape a recipe; always returns the draft + quality report, uploads only when the gate passes                                                                                                                                                                            |
 | `set_custom_recipe_image`   | Upload a photo (path or URL, JPEG/PNG, ≥80×80 px, ≤10 MB) for a custom recipe via Vorwerk's signed Cloudinary flow                                                                                                                                                       |
 
@@ -360,37 +365,37 @@ credentials are never sent there.
 
 ### Shopping list
 
-| Tool                                       | Purpose                                                                                                                                                         |
-|--------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `get_shopping_list`                        | Return all items grouped by source (recipe / additional), plus the recipes currently on the list                                                                |
-| `add_recipes_to_shopping_list`             | Add all ingredients of one or more recipes — or, with `from_date`/`to_date`, of every recipe planned in that calendar range (max 4 weeks, incl. custom recipes) |
-| `remove_recipes_from_shopping_list`        | Remove ingredients of given recipes                                                                                                                             |
-| `add_custom_recipes_to_shopping_list`      | Add all ingredients of one or more **custom** recipes                                                                                                           |
-| `remove_custom_recipes_from_shopping_list` | Remove ingredients of given **custom** recipes                                                                                                                  |
-| `set_ingredient_items_ownership`           | Check or uncheck recipe-derived ingredient items by ID                                                                                                          |
-| `add_additional_items`                     | Add free-text items (not tied to a recipe)                                                                                                                      |
-| `rename_additional_items`                  | Rename free-text items in place by ID                                                                                                                           |
-| `set_additional_items_ownership`           | Check or uncheck free-text items by ID                                                                                                                          |
-| `remove_additional_items`                  | Remove free-text items by ID                                                                                                                                    |
-| `clear_shopping_list`                      | Remove every item from the list                                                                                                                                 |
+| Tool                                       | Purpose                                                                                                                                                                       |
+|--------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `get_shopping_list`                        | Return all items grouped by source (recipe / additional), plus the recipes currently on the list                                                                              |
+| `add_recipes_to_shopping_list`             | Add all ingredients of one or more recipes (catalogue and custom ULIDs may be mixed) — or, with `from_date`/`to_date`, of every recipe planned in that calendar range (max 4 weeks) |
+| `remove_recipes_from_shopping_list`        | Remove ingredients of given recipes (catalogue and custom ULIDs may be mixed)                                                                                                 |
+| `add_custom_recipes_to_shopping_list`      | Add all ingredients of one or more **custom** recipes                                                                                                                         |
+| `remove_custom_recipes_from_shopping_list` | Remove ingredients of given **custom** recipes                                                                                                                                |
+| `set_ingredient_items_ownership`           | Check or uncheck recipe-derived ingredient items by ID                                                                                                                        |
+| `add_additional_items`                     | Add free-text items (not tied to a recipe)                                                                                                                                    |
+| `rename_additional_items`                  | Rename free-text items in place by ID                                                                                                                                         |
+| `set_additional_items_ownership`           | Check or uncheck free-text items by ID                                                                                                                                        |
+| `remove_additional_items`                  | Remove free-text items by ID                                                                                                                                                  |
+| `clear_shopping_list`                      | Remove every item from the list                                                                                                                                               |
 
 ### Calendar / meal plan
 
-| Tool                                 | Purpose                                           |
-|--------------------------------------|---------------------------------------------------|
-| `get_calendar_week`                  | Meal plan for the week containing the given date  |
-| `add_recipes_to_calendar`            | Schedule one or more recipes on a specific date   |
-| `remove_recipe_from_calendar`        | Remove a planned recipe from a date               |
-| `add_custom_recipes_to_calendar`     | Schedule one or more **custom** recipes on a date |
-| `remove_custom_recipe_from_calendar` | Remove a planned **custom** recipe from a date    |
+| Tool                                 | Purpose                                                                                                          |
+|--------------------------------------|------------------------------------------------------------------------------------------------------------------|
+| `get_calendar_week`                  | Meal plan for the week containing `day` (default: today), with planned custom recipes resolved (`is_custom=true`) |
+| `add_recipes_to_calendar`            | Schedule one or more recipes on a specific date (catalogue and custom ULIDs may be mixed)                        |
+| `remove_recipe_from_calendar`        | Remove a planned recipe (catalogue or custom ULID) from a date                                                   |
+| `add_custom_recipes_to_calendar`     | Schedule one or more **custom** recipes on a date                                                                |
+| `remove_custom_recipe_from_calendar` | Remove a planned **custom** recipe from a date                                                                   |
 
 ### Discovery (search & suggestions)
 
-| Tool                               | Purpose                                                                                                                                                                                 |
-|------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `search_recipes`                   | Search the recipe catalogue; optional filters: total time, difficulty, categories, required/excluded ingredients, min rating, portions, device model, accessories, sort order         |
-| `suggest_recipes_from_ingredients` | Rank recipes by ingredient match — library-wide, or only inside the given `collection_ids`                                                                                              |
-| `get_recipe_recommendations`       | Personalized "For you" feed; with `recipe_id`, recipes similar to that one                                                                                                              |
+| Tool                               | Purpose                                                                                                                                                                                          |
+|------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `search_recipes`                   | Search the recipe catalogue (optional `query`, 0-based `page` pagination, returns `url`); filters: total time, difficulty, categories, required/excluded ingredients, min rating, portions, device, accessories, sort |
+| `suggest_recipes_from_ingredients` | Rank recipes by ingredient match — library-wide, or only inside the given `collection_ids`                                                                                                       |
+| `get_recipe_recommendations`       | Personalized "For you" feed; with `recipe_id`, recipes similar to that one                                                                                                                       |
 
 ### Interactions (rating, bookmark, note, history)
 
@@ -413,17 +418,18 @@ Beyond tools, the server exposes MCP **resources** (read-only context an
 MCP client can attach without spending a tool call) and **prompts**
 (predefined workflows):
 
-| Resource URI                         | Content                                            |
-|--------------------------------------|----------------------------------------------------|
-| `cookidough://shopping-list`         | The current shopping list incl. its recipes (JSON) |
-| `cookidough://calendar/current-week` | The meal plan for the week containing today (JSON) |
-| `cookidough://custom-recipes`        | All custom recipes owned by the user (JSON)        |
-| `cookidough://modes`                 | Modes, speeds and temperatures the recipe editor offers (JSON) |
+| Resource URI                         | Content                                                       |
+|--------------------------------------|---------------------------------------------------------------|
+| `cookidough://shopping-list`         | The current shopping list incl. its recipes (JSON)            |
+| `cookidough://calendar/current-week` | The meal plan for the week containing today (JSON)            |
+| `cookidough://custom-recipes`        | All custom recipes owned by the user (JSON)                   |
+| `cookidough://modes`                 | Modes, speeds and temperatures the recipe editor offers (JSON)|
 
-| Prompt             | Workflow                                                                                                 |
-|--------------------|----------------------------------------------------------------------------------------------------------|
-| `plan_week`        | Plan seven dinners (servings, diet, time budget) → confirm → schedule → fill the shopping list |
-| `cook_from_pantry` | Suggest tonight's recipe from the ingredients on hand and offer to complete the shopping list            |
+| Prompt                 | Workflow                                                                                              |
+|------------------------|-------------------------------------------------------------------------------------------------------|
+| `plan_week`            | Plan seven dinners (servings, diet, time budget) → confirm → schedule → fill the shopping list        |
+| `cook_from_pantry`     | Suggest tonight's recipe from the ingredients on hand and offer to complete the shopping list         |
+| `create_custom_recipe` | Create a guided-cooking custom recipe: check modes → draft → validate & preview → confirm → upload    |
 
 ## Quality gate
 
@@ -675,14 +681,40 @@ COOKIDOUGH_MCP_PORT=8765 \
 ```
 
 The server then speaks the MCP streamable-HTTP protocol on the configured
-host/port.
+host/port (`http://<host>:8765/mcp`).
+
+### Docker (Streamable HTTP)
+
+Pre-built multi-architecture images (`linux/amd64`, `linux/arm64`) are
+published to GitHub Container Registry by `.github/workflows/docker.yml` on
+every push to `main` and every version tag (`v*`):
+
+```bash
+docker run --rm -p 8765:8765 \
+  -e COOKIDOUGH_EMAIL="you@example.com" \
+  -e COOKIDOUGH_PASSWORD="your-password" \
+  -e COOKIDOUGH_COUNTRY="de" \
+  -e COOKIDOUGH_LANGUAGE="de-DE" \
+  -e COOKIDOUGH_TOKEN_FILE="/data/token.json" \
+  -v cookidough-data:/data \
+  ghcr.io/tobilektri/cookidough-mcp:latest
+```
+
+The container defaults to `COOKIDOUGH_MCP_MODE=http`,
+`COOKIDOUGH_MCP_HOST=0.0.0.0`, and `COOKIDOUGH_MCP_PORT=8765`, and runs as
+a non-root user (`UID 1000`). To include optional mainland-China image
+upload support (`cos-python-sdk-v5`) when building locally:
+
+```bash
+docker build --build-arg INSTALL_EXTRAS=china -t cookidough-mcp .
+```
 
 ## Development
 
 Manual environment (without `run.sh`):
 
 ```bash
-git clone https://github.com/Poket-Jony/cookidough-mcp.git
+git clone https://github.com/tobilektri/cookidough-mcp.git
 cd cookidough-mcp
 uv venv && source .venv/bin/activate
 uv pip install -e ".[dev]"      # or: pip install -e ".[dev]"
@@ -734,34 +766,42 @@ The `Publish` workflow (`.github/workflows/publish.yml`) checks that the
 versions match, runs `./check.sh`, publishes the package to PyPI via
 trusted publishing and the server to the official
 [MCP Registry](https://registry.modelcontextprotocol.io) via GitHub OIDC —
-no tokens or secrets involved. One-time setup on PyPI: add a pending
-trusted publisher for project `cookidough-mcp`, repository
-`Poket-Jony/cookidough-mcp`, workflow `publish.yml`, environment `pypi`.
+no tokens or secrets involved. The `Docker` workflow
+(`.github/workflows/docker.yml`) builds and pushes multi-arch Streamable
+HTTP container images to `ghcr.io/tobilektri/cookidough-mcp`. One-time
+setup on PyPI: add a pending trusted publisher for project
+`cookidough-mcp`, repository `tobilektri/cookidough-mcp`, workflow
+`publish.yml`, environment `pypi`.
 
 ## Architecture
 
 ```
 src/cookidough_mcp/
-├── config.py        # Pydantic-settings, env-driven Settings
-├── constants.py     # Timeouts and other shared constants
-├── context.py       # AppContext + ToolContext type alias
-├── errors.py        # Domain exception hierarchy
+├── config.py            # Pydantic-settings, env-driven Settings
+├── constants.py         # Timeouts and other shared constants
+├── context.py           # AppContext + ToolContext type alias
+├── errors.py            # Domain exception hierarchy
 ├── models.py            # Pydantic DTOs for every tool I/O
 ├── annotation_models.py # Guided-cooking annotation DTOs (discriminated union)
+├── annotations.py       # Annotation inferrer (text patterns → StepAnnotation)
+├── editor_format.py     # Canonical Cookidoo editor text + preview formatter
+├── editor_rules.py      # Editor variants (TM6/TM7) and value limits per annotation
+├── mode_catalog.py      # Mode catalog parsed from the recipe editor page
+├── step_text.py         # formattedText → plain text (markup, appliance icons)
 ├── session.py           # Repository facade over cookidoo-api + custom HTTP
 ├── china_client.py      # Platform client for the mainland-China deployment
 ├── transport.py         # Stdio / HTTP transport strategies
 ├── quality.py           # Recipe quality rule strategies
-├── annotations.py       # Annotation inferrer (text patterns → StepAnnotation)
 ├── web_import.py        # recipe-scrapers adapter → CustomRecipeDraft
 ├── resources.py         # MCP resources + prompts (read-only context, workflows)
-├── server.py        # MCPServer instance + lifespan
-└── tools/           # Thin tool adapters: one module per domain
+├── server.py            # MCPServer instance + lifespan
+└── tools/               # Thin tool adapters: one module per domain
 ```
 
-`session.py` is the only module that imports from `cookidoo-api`; every
-tool talks to the session through `CookidoughSessionProtocol`, so swapping
-the upstream client only touches one file.
+`session.py` and `china_client.py` are the only modules that import from
+`cookidoo-api`; every tool talks to the session through
+`CookidoughSessionProtocol`, so swapping the upstream client only touches
+the session layer.
 
 ## Troubleshooting
 
@@ -797,10 +837,11 @@ Your virtualenv is on the wrong `mcp` major. This server targets
 **`Access token request failed due to bad request, please check your email or refresh token`**
 Vorwerk retired the `grant_type=password` OAuth flow used by
 `cookidoo-api ≤ 0.17.0` in May 2026. This project requires `cookidoo-api
->=0.18,<0.19`, which ships the browser OAuth2 flow. If you see this error
-you're on an older version — run `./run.sh` (the install marker is keyed
-off `pyproject.toml`, so editing it forces a reinstall) or, for a manual
-install, `pip install --upgrade 'cookidoo-api>=0.18,<0.19'`.
+>=0.19`, which ships the browser OAuth2 flow and custom-recipe calendar
+resolution. If you see this error you're on an older version — run
+`./run.sh` (the install marker is keyed off `pyproject.toml`, so editing it
+forces a reinstall) or, for a manual install,
+`pip install --upgrade 'cookidoo-api>=0.19'`.
 
 **The server logs in again on every restart although persistence is configured**
 `COOKIDOUGH_COOKIES_FILE` was renamed to `COOKIDOUGH_TOKEN_FILE` when

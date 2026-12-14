@@ -17,9 +17,11 @@ only some of them itself (an unknown TTS temperature or speed, or a turbo time o
 annotations are checked here before upload.
 """
 
+from __future__ import annotations
+
 from collections.abc import Iterable
 from enum import StrEnum
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from .annotation_models import (
     BlendModeAnnotation,
@@ -32,6 +34,9 @@ from .annotation_models import (
     TurboModeAnnotation,
     WarmUpModeAnnotation,
 )
+
+if TYPE_CHECKING:
+    from .models import ModeCatalog
 
 VAROMA_TEMPERATURE = "varoma"
 
@@ -95,76 +100,132 @@ def off_time_grid(seconds: int) -> bool:
     return True
 
 
-def annotation_problem(annotation: StepAnnotation, variant: EditorVariant) -> str | None:
+def annotation_problem(
+    annotation: StepAnnotation,
+    variant: EditorVariant,
+    catalog: ModeCatalog | None = None,
+) -> str | None:
     """Explain why the editor cannot produce ``annotation``, or ``None`` if it can."""
     if isinstance(annotation, TtsAnnotation):
-        return _tts_problem(annotation, variant)
+        return _tts_problem(annotation, variant, catalog)
     mode = getattr(annotation, "name", None)
-    if isinstance(mode, ModeName) and not mode_available(mode, variant):
-        return (
-            f"the {mode} MODE exists in the TM7 editor only; "
-            "add 'TM7' to tools or use a TTS annotation instead"
+    if isinstance(mode, ModeName):
+        tm7_only_in_catalog = catalog is not None and any(
+            m.name == mode.value and m.tm7_only for m in catalog.modes
         )
-    return _mode_problem(annotation, variant)
+        if not mode_available(mode, variant) or (
+            tm7_only_in_catalog and variant is not EditorVariant.TM7
+        ):
+            return (
+                f"the {mode} MODE exists in the TM7 editor only; "
+                "add 'TM7' to tools or use a TTS annotation instead"
+            )
+    return _mode_problem(annotation, variant, catalog)
 
 
-def _tts_problem(annotation: TtsAnnotation, variant: EditorVariant) -> str | None:
+def _tts_problem(
+    annotation: TtsAnnotation, variant: EditorVariant, catalog: ModeCatalog | None
+) -> str | None:
     data = annotation.data
-    if data.speed not in SPEEDS:
+    speeds = tuple(catalog.speeds) if catalog is not None and catalog.speeds else SPEEDS
+    if data.speed not in speeds:
         if data.speed == "anbrat":
             return (
                 "there is no 'Anbratstufe' speed; on the TM7 use the browning MODE "
                 "('<n> Min./<°C>/Leicht' or '/Intensiv')"
             )
-        return f"speed {data.speed!r} does not exist (allowed: {', '.join(SPEEDS)})"
+        return f"speed {data.speed!r} does not exist (allowed: {', '.join(speeds)})"
     if data.time > MAX_TIME_SECONDS:
         return "the time can be at most 99 min"
+    tts_temps = (
+        tuple(t for t in catalog.temperatures if t.isdigit() and int(t) <= 120)
+        if catalog is not None and catalog.temperatures
+        else TTS_TEMPERATURES
+    )
     temperature = data.temperature.value if data.temperature is not None else None
     if temperature == VAROMA_TEMPERATURE:
-        if not varoma_is_temperature(variant):
+        varoma_offered = (
+            catalog is None
+            or not catalog.temperatures
+            or (VAROMA_TEMPERATURE in catalog.temperatures)
+        )
+        if not varoma_is_temperature(variant) or not varoma_offered:
             return (
                 "Varoma is not a TTS temperature in the TM7 editor (tools contain 'TM7'); "
                 "use a MODE/steaming annotation instead"
             )
-    elif temperature is not None and temperature not in TTS_TEMPERATURES:
+    elif temperature is not None and temperature not in tts_temps:
         return (
             f"{temperature} °C is not a temperature the appliance offers "
-            f"(allowed: {', '.join(TTS_TEMPERATURES)} °C and Varoma)"
+            f"(allowed: {', '.join(tts_temps)} °C and Varoma)"
         )
     if temperature is not None and data.speed != "soft" and float(data.speed) > MAX_HEATING_SPEED:
         return "heating is only possible up to speed 6"
     return None
 
 
-def _mode_problem(annotation: StepAnnotation, variant: EditorVariant) -> str | None:
+def _mode_problem(
+    annotation: StepAnnotation, variant: EditorVariant, catalog: ModeCatalog | None
+) -> str | None:
+    catalog_speeds = set(catalog.speeds) if catalog is not None and catalog.speeds else None
+    catalog_temps = (
+        set(catalog.temperatures) if catalog is not None and catalog.temperatures else None
+    )
     if isinstance(annotation, DoughModeAnnotation):
         return _range_problem("dough time", annotation.data.time, DOUGH_TIME_SECONDS)
     if isinstance(annotation, TurboModeAnnotation):
-        if annotation.data.time not in TURBO_TIMES_SECONDS:
-            return "the turbo time must be 0.5, 1 or 2 s"
+        turbo_times = (
+            tuple(float(t) for t in catalog.turbo_times)
+            if catalog is not None and catalog.turbo_times
+            else TURBO_TIMES_SECONDS
+        )
+        if annotation.data.time not in turbo_times:
+            parts = [str(int(t)) if float(t).is_integer() else str(t) for t in turbo_times]
+            formatted = f"{', '.join(parts[:-1])} or {parts[-1]}" if len(parts) > 1 else parts[0]
+            return f"the turbo time must be {formatted} s"
         pulses = annotation.data.pulseCount
         if pulses is None:
             return None
         if variant is not EditorVariant.TM7:
             return "turbo pulses exist in the TM7 editor only; leave pulseCount out"
-        return _range_problem("turbo pulse count", pulses, TURBO_PULSE_COUNTS)
+        pulse_bounds = (
+            (int(catalog.pulse_counts[0]), int(catalog.pulse_counts[-1]))
+            if catalog is not None and catalog.pulse_counts
+            else TURBO_PULSE_COUNTS
+        )
+        return _range_problem("turbo pulse count", pulses, pulse_bounds)
     if isinstance(annotation, BlendModeAnnotation):
-        if annotation.data.speed not in BLEND_SPEEDS:
-            return f"the blend speed must be one of {', '.join(BLEND_SPEEDS)}"
+        blend_speeds = tuple(
+            s for s in BLEND_SPEEDS if catalog_speeds is None or s in catalog_speeds
+        )
+        if annotation.data.speed not in blend_speeds:
+            return f"the blend speed must be one of {', '.join(blend_speeds)}"
         return _range_problem("blend time", annotation.data.time, BLEND_TIME_SECONDS)
     if isinstance(annotation, WarmUpModeAnnotation):
-        if annotation.data.speed not in WARM_UP_SPEEDS:
-            return f"the warm-up speed must be one of {', '.join(WARM_UP_SPEEDS)}"
-        if annotation.data.temperature.value not in WARM_UP_TEMPERATURES:
-            return f"the warm-up temperature must be one of {', '.join(WARM_UP_TEMPERATURES)} °C"
+        warm_up_speeds = tuple(
+            s for s in WARM_UP_SPEEDS if catalog_speeds is None or s in catalog_speeds
+        )
+        warm_up_temps = tuple(
+            t for t in WARM_UP_TEMPERATURES if catalog_temps is None or t in catalog_temps
+        )
+        if annotation.data.speed not in warm_up_speeds:
+            return f"the warm-up speed must be one of {', '.join(warm_up_speeds)}"
+        if annotation.data.temperature.value not in warm_up_temps:
+            return f"the warm-up temperature must be one of {', '.join(warm_up_temps)} °C"
         return None
     if isinstance(annotation, SteamingModeAnnotation):
-        if annotation.data.speed not in STEAMING_SPEEDS:
-            return f"the steaming speed must be one of {', '.join(STEAMING_SPEEDS)}"
+        steaming_speeds = tuple(
+            s for s in STEAMING_SPEEDS if catalog_speeds is None or s in catalog_speeds
+        )
+        if annotation.data.speed not in steaming_speeds:
+            return f"the steaming speed must be one of {', '.join(steaming_speeds)}"
         return _range_problem("steaming time", annotation.data.time, (1, MAX_TIME_SECONDS))
     if isinstance(annotation, BrowningModeAnnotation):
-        if annotation.data.temperature.value not in BROWNING_TEMPERATURES:
-            return f"the browning temperature must be one of {', '.join(BROWNING_TEMPERATURES)} °C"
+        browning_temps = tuple(
+            t for t in BROWNING_TEMPERATURES if catalog_temps is None or t in catalog_temps
+        )
+        if annotation.data.temperature.value not in browning_temps:
+            return f"the browning temperature must be one of {', '.join(browning_temps)} °C"
         return _range_problem("browning time", annotation.data.time, BROWNING_TIME_SECONDS)
     return None
 
@@ -178,11 +239,21 @@ def _range_problem(label: str, value: float, bounds: tuple[int, int]) -> str | N
 
 __all__ = [
     "BLEND_SPEEDS",
+    "BLEND_TIME_SECONDS",
     "BROWNING_TEMPERATURES",
+    "BROWNING_TIME_SECONDS",
+    "DOUGH_TIME_SECONDS",
+    "MAX_HEATING_SPEED",
+    "MAX_TIME_SECONDS",
     "SPEEDS",
+    "STEAMING_SPEEDS",
     "TM7_ONLY_MODES",
     "TTS_TEMPERATURES",
+    "TURBO_PULSE_COUNTS",
+    "TURBO_TIMES_SECONDS",
     "VAROMA_TEMPERATURE",
+    "WARM_UP_SPEEDS",
+    "WARM_UP_TEMPERATURES",
     "EditorVariant",
     "annotation_problem",
     "editor_variant",

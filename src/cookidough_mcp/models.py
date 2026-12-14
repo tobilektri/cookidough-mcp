@@ -178,6 +178,7 @@ class CustomRecipeSummary(_Model):
     created_at: str | None = None
     total_time_seconds: int | None = None
     servings: int | None = None
+    tools: list[str] = Field(default_factory=list)
 
 
 class CustomRecipeDetails(_Model):
@@ -190,6 +191,7 @@ class CustomRecipeDetails(_Model):
     tools: list[str] = Field(default_factory=list)
     ingredients: list[str] = Field(default_factory=list)
     instructions: list[str] = Field(default_factory=list)
+    hints: list[str] = Field(default_factory=list)
     thumbnail: str | None = None
     image: str | None = None
 
@@ -252,6 +254,7 @@ class CalendarRecipe(_Model):
     url: str
     thumbnail: str | None = None
     image: str | None = None
+    is_custom: bool = False
 
 
 class CalendarDay(_Model):
@@ -374,11 +377,42 @@ class QualityIssue(_Model):
     message: str
 
 
+class StepAnnotationPreview(_Model):
+    """Detected guided-cooking settings, linked ingredients and warnings for one step."""
+
+    step_index: int = Field(ge=0)
+    settings: list[str] = Field(default_factory=list)
+    linked_ingredients: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class AnnotationPreviewReport(_Model):
+    """Summary of all guided-cooking annotations and ingredient links detected in a draft."""
+
+    steps: list[StepAnnotationPreview] = Field(default_factory=list)
+    linked_ingredients: list[str] = Field(default_factory=list)
+    unlinked_ingredients: list[str] = Field(default_factory=list)
+    has_guided_cooking_settings: bool = False
+    catalog_source: Literal["live", "builtin"] = "builtin"
+    catalog_note: str | None = None
+
+
 class QualityReport(_Model):
     score: int = Field(ge=0, le=100)
     threshold: int = Field(ge=0, le=100)
     meets_bar: bool
     issues: list[QualityIssue] = Field(default_factory=list)
+    annotations_preview: AnnotationPreviewReport | None = None
+
+
+class StepUpdateResult(_Model):
+    """Outcome of ``update_custom_recipe_steps``."""
+
+    recipe_id: str = Field(min_length=1)
+    url: str
+    step_count: int = Field(ge=1)
+    editor_variant: Literal["TM6", "TM7"]
+    annotations_preview: AnnotationPreviewReport
 
 
 class ThermomixMode(_Model):
@@ -387,6 +421,10 @@ class ThermomixMode(_Model):
     name: str = Field(min_length=1, description="Lowercase MODE name, e.g. 'dough'.")
     title: str = Field(description="Localised name the platform shows, e.g. 'Teig kneten'.")
     tm7_only: bool = Field(description="Offered by the TM7 editor only.")
+
+
+def _default_editor_labels() -> dict[str, str]:
+    return {"minutes": "Min.", "seconds": "Sek.", "speed": "Stufe", "varoma": "Varoma"}
 
 
 class ModeCatalog(_Model):
@@ -399,8 +437,13 @@ class ModeCatalog(_Model):
     pulse_counts: list[str] = Field(default_factory=list)
     steaming_accessories: dict[str, str] = Field(default_factory=dict)
     browning_powers: dict[str, str] = Field(default_factory=dict)
+    labels: dict[str, str] = Field(default_factory=_default_editor_labels)
     source: Literal["live", "builtin"] = Field(
         description="'live' when read from the platform, 'builtin' for the shipped snapshot."
+    )
+    note: str | None = Field(
+        default=None,
+        description="Reason the shipped snapshot was used instead of the live editor page.",
     )
 
 
@@ -414,7 +457,7 @@ class ModeSpelling(_Model):
 
 
 class AvailableModes(_Model):
-    """Modes usable in a recipe with the given tools, plus what is not."""
+    """Modes usable in a recipe with the given tools, plus TTS rules and what is not."""
 
     editor_variant: Literal["TM6", "TM7"]
     modes: list[ModeSpelling] = Field(default_factory=list)
@@ -425,7 +468,33 @@ class AvailableModes(_Model):
         default_factory=list,
         description="Offered by the platform, but not yet known to this server.",
     )
+    tts_temperatures: list[str] = Field(
+        default_factory=list,
+        description="Allowed Celsius temperatures for normal TTS settings in this editor.",
+    )
+    varoma_as_tts: bool = Field(
+        default=False,
+        description="Whether Varoma is allowed as a TTS temperature (TM6 editor only).",
+    )
+    max_heating_speed: float = Field(
+        default=6.0,
+        description="Maximum speed allowed when a TTS step also heats.",
+    )
+    speeds: list[str] = Field(
+        default_factory=list,
+        description="Allowed speeds in this editor ('soft' plus numeric half-steps).",
+    )
+    labels: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Localised labels used by the platform editor (minutes, seconds, speed, varoma)."
+        ),
+    )
     source: Literal["live", "builtin"]
+    note: str | None = Field(
+        default=None,
+        description="Reason the shipped snapshot was used instead of the live editor page.",
+    )
 
 
 class UploadResult(_Model):
@@ -462,6 +531,7 @@ class RecipeSearchResult(_Model):
 
     id: str = Field(min_length=1)
     name: str
+    url: str | None = None
     rating: float | None = None
     number_of_ratings: int | None = None
     total_time_seconds: int | None = None

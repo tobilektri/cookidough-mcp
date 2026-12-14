@@ -84,3 +84,38 @@ def register(mcp: MCPServer, app: AppContext) -> None:
             f"their missing ingredients, and offer to put the missing items "
             f"on my shopping list via add_additional_items."
         )
+
+    @mcp.prompt()
+    def create_custom_recipe(
+        dish: str,
+        servings: int = 4,
+        device: str = "TM6",
+        language: str = "German",
+    ) -> str:
+        """Create a guided-cooking custom recipe with validated settings and ingredient links."""
+        normalized_device = device.strip().upper() or "TM6"
+        return (
+            f"Create a Thermomix recipe for '{dish}' ({servings} servings) for my "
+            f"{normalized_device} and save it to my account.\n\n"
+            f"Rules for the recipe:\n"
+            f"- Ingredients: one per line, short and without preparation notes "
+            f"('1 Zwiebel', not '1 Zwiebel, halbiert'). Put preparation details into the step.\n"
+            f"- Mention every ingredient verbatim in the steps so it becomes an ingredient link.\n"
+            f"- Write each Thermomix setting in Cookidoo notation as time/temperature/speed, e.g. "
+            f"'5 Sek./Stufe 5', '3 Min./120°C/Stufe 1', '15 Min./100°C/Linkslauf/Stufe 1' or "
+            f"'12 Min./100°C/Linkslauf/Sanftrührstufe'.\n"
+            f"- Use Thermomix modes where appropriate, written exactly as get_thermomix_modes "
+            f"shows them (e.g. 'Teig kneten/2 Min.', 'Turbo/1 Sek.', '[Reis kochen]').\n"
+            f"- Use at most one Thermomix setting or mode per step; split longer sequences.\n"
+            f"- Set tools=['{normalized_device}'] on the draft.\n"
+            f"- Write the recipe in {language}.\n\n"
+            f"Workflow:\n"
+            f"1. Call get_thermomix_modes(tools=['{normalized_device}']) and use only the modes "
+            f"and values it lists.\n"
+            f"2. Build the draft via generate_recipe_structure and check it with "
+            f"validate_recipe_quality. If the quality report or annotations_preview lists "
+            f"warnings, unrecognised settings or unlinked ingredients, fix the steps and "
+            f"validate again until everything is clean.\n"
+            f"3. Present the recipe to me and wait for my OK.\n"
+            f"4. Upload it with upload_custom_recipe and share the recipe ID and URL."
+        )

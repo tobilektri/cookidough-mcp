@@ -17,6 +17,7 @@ from cookidough_mcp.context import AppContext
 from cookidough_mcp.mode_catalog import BUILTIN_CATALOG
 from cookidough_mcp.models import (
     AdditionalItemRename,
+    AnnotationPreviewReport,
     CalendarDay,
     CalendarRecipe,
     CalendarShoppingSummary,
@@ -33,11 +34,13 @@ from cookidough_mcp.models import (
     RecipeImage,
     RecipeInteractions,
     RecipeSearchResult,
+    RecipeStep,
     RecipeSuggestion,
     ShoppingItemOwnershipUpdate,
     ShoppingItemSource,
     ShoppingList,
     ShoppingListItem,
+    StepUpdateResult,
     Subscription,
     UserProfile,
 )
@@ -49,10 +52,16 @@ from cookidough_mcp.web_import import WebRecipeImporter
 @dataclass
 class _Calls:
     add_recipes_to_shopping_list: list[list[str]] = field(default_factory=list)
+    remove_recipes_from_shopping_list: list[list[str]] = field(default_factory=list)
     upload_drafts: list[Any] = field(default_factory=list)
     update_drafts: list[tuple[str, Any]] = field(default_factory=list)
+    update_steps: list[tuple[str, list[RecipeStep], list[str] | None]] = field(default_factory=list)
     add_custom_recipes_to_shopping_list: list[list[str]] = field(default_factory=list)
+    remove_custom_recipes_from_shopping_list: list[list[str]] = field(default_factory=list)
+    add_recipes_to_calendar: list[tuple[date, list[str]]] = field(default_factory=list)
+    remove_recipe_from_calendar: list[tuple[date, str]] = field(default_factory=list)
     add_custom_recipes_to_calendar: list[tuple[date, list[str]]] = field(default_factory=list)
+    remove_custom_recipe_from_calendar: list[tuple[date, str]] = field(default_factory=list)
     set_ingredient_ownership: list[list[ShoppingItemOwnershipUpdate]] = field(default_factory=list)
     set_additional_ownership: list[list[ShoppingItemOwnershipUpdate]] = field(default_factory=list)
     rename_additional: list[list[AdditionalItemRename]] = field(default_factory=list)
@@ -187,7 +196,7 @@ class FakeSession:
         return len(recipe_ids) * 3
 
     async def remove_recipes_from_shopping_list(self, recipe_ids: list[str]) -> None:
-        return None
+        self.calls.remove_recipes_from_shopping_list.append(list(recipe_ids))
 
     async def add_additional_items(self, names: list[str]) -> list[ShoppingListItem]:
         return [
@@ -218,9 +227,11 @@ class FakeSession:
         ]
 
     async def add_recipes_to_calendar(self, day: date, recipe_ids: list[str]) -> CalendarDay:
+        self.calls.add_recipes_to_calendar.append((day, list(recipe_ids)))
         return CalendarDay(id=day.isoformat(), title="Monday")
 
     async def remove_recipe_from_calendar(self, day: date, recipe_id: str) -> CalendarDay:
+        self.calls.remove_recipe_from_calendar.append((day, recipe_id))
         return CalendarDay(id=day.isoformat(), title="Monday")
 
     async def add_custom_recipes_to_calendar(self, day: date, recipe_ids: list[str]) -> CalendarDay:
@@ -228,6 +239,7 @@ class FakeSession:
         return CalendarDay(id=day.isoformat(), title="Monday", custom_recipe_ids=list(recipe_ids))
 
     async def remove_custom_recipe_from_calendar(self, day: date, recipe_id: str) -> CalendarDay:
+        self.calls.remove_custom_recipe_from_calendar.append((day, recipe_id))
         return CalendarDay(id=day.isoformat(), title="Monday")
 
     async def list_custom_recipes(self) -> list[CustomRecipeSummary]:
@@ -243,6 +255,21 @@ class FakeSession:
     async def update_custom_recipe(self, recipe_id: str, draft: Any) -> tuple[str, str]:
         self.calls.update_drafts.append((recipe_id, draft))
         return recipe_id, f"https://cookidoo.de/created-recipes/de-DE/{recipe_id}"
+
+    async def update_custom_recipe_steps(
+        self,
+        recipe_id: str,
+        steps: list[RecipeStep],
+        ingredients: list[str] | None = None,
+    ) -> StepUpdateResult:
+        self.calls.update_steps.append((recipe_id, list(steps), ingredients))
+        return StepUpdateResult(
+            recipe_id=recipe_id,
+            url=f"https://cookidoo.de/created-recipes/de-DE/{recipe_id}",
+            step_count=len(steps),
+            editor_variant="TM6",
+            annotations_preview=AnnotationPreviewReport(catalog_source="builtin"),
+        )
 
     async def set_custom_recipe_image(
         self, recipe_id: str, image_source: str
@@ -274,7 +301,7 @@ class FakeSession:
         return len(recipe_ids) * 2
 
     async def remove_custom_recipes_from_shopping_list(self, recipe_ids: list[str]) -> None:
-        return None
+        self.calls.remove_custom_recipes_from_shopping_list.append(list(recipe_ids))
 
     async def set_ingredient_items_ownership(
         self, updates: list[ShoppingItemOwnershipUpdate]
@@ -309,9 +336,10 @@ class FakeSession:
 
     async def search_recipes(
         self,
-        query: str,
+        query: str = "",
         limit: int = 10,
         *,
+        page: int = 0,
         max_total_minutes: int | None = None,
         difficulty: str | None = None,
         categories: list[str] | None = None,
@@ -326,6 +354,7 @@ class FakeSession:
         self.calls.search_recipes.append((query, limit))
         self.calls.search_filters.append(
             {
+                "page": page,
                 "max_total_minutes": max_total_minutes,
                 "difficulty": difficulty,
                 "categories": categories,
@@ -342,6 +371,7 @@ class FakeSession:
             RecipeSearchResult(
                 id="s1",
                 name=f"Result for {query}",
+                url="https://cookidoo.de/recipes/recipe/de-DE/s1",
                 rating=4.5,
                 number_of_ratings=10,
                 total_time_seconds=1800,

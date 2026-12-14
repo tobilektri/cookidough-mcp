@@ -14,6 +14,7 @@ from pydantic import Field
 
 from ..constants import DEFAULT_DEVICE_MODELS, MAX_RECIPE_DETAILS_PER_CALL, DeviceModel
 from ..context import AppContext, ToolContext, get_context
+from ..editor_format import strip_step_list_marker
 from ..editor_rules import editor_variant
 from ..errors import QualityGateError
 from ..mode_catalog import available_modes
@@ -26,6 +27,7 @@ from ..models import (
     QualityReport,
     RecipeDetailsResult,
     RecipeStep,
+    StepUpdateResult,
     UploadResult,
     WebImportResult,
 )
@@ -71,7 +73,9 @@ def register(mcp: MCPServer) -> None:
     async def get_custom_recipe_details(ctx: ToolContext, recipe_id: str) -> CustomRecipeDetails:
         """Fetch full details of the authenticated user's custom recipe by its ID.
 
-        Steps come back as plain text without their guided-cooking annotations.
+        Steps come back as plain text in upload-ready notation (reverse/soft
+        icons spelled out, mode glyphs stripped). Includes ``hints`` and
+        ``tools`` so a fetch-edit-resubmit cycle preserves every field.
         """
         return await get_context(ctx).session.get_custom_recipe_details(recipe_id)
 
@@ -103,37 +107,38 @@ def register(mcp: MCPServer) -> None:
     ) -> CustomRecipeDraft:
         """Build a validated custom-recipe draft ready for quality check and upload.
 
-        ``tools`` lists the device generations the recipe is
-        compatible with — allowed values are ``"TM5"``, ``"TM6"``, ``"TM7"``
-        and nothing else. It is NOT a list of bowl accessories (Mixtopf,
-        Spatel, Varoma, Schmetterling, ...). Pick the lowest TM model that
-        can still run every step (e.g. ``Sanftrührstufe`` / ``speed="soft"``
-        requires TM6+, ``rice_cooker`` mode is TM7-only). Default: all three.
+        ``tools`` lists the device generations the recipe is compatible with —
+        allowed values are ``"TM5"``, ``"TM6"``, ``"TM7"`` and nothing else.
+        It is NOT a list of bowl accessories (Mixtopf, Spatel, Varoma,
+        Schmetterling, ...). As soon as ``"TM7"`` is included, TM7 editor rules
+        apply (``browning`` and ``steaming`` available; Varoma is ``steaming``).
+        Without ``"TM7"``, TM6 editor rules apply (Varoma is a TTS temperature;
+        ``dough``, ``turbo``, ``blend``, ``warm_up`` and ``rice_cooker`` are all
+        available in both editors). Default: all three.
 
         Each step may be either a plain string or a ``RecipeStep`` carrying
-        explicit ``annotations``. Supported annotation kinds:
+        explicit ``annotations``. Leading list markers (``1.``, ``-``) on plain
+        step strings are stripped automatically.
 
-        - ``TTS`` (time/speed instruction, optionally with temperature and
-          rotation direction)
-        - ``INGREDIENT`` (highlights a span as an ingredient reference)
-        - ``MODE`` with ``name`` ∈ {``browning``, ``steaming``, ``dough``,
-          ``turbo``, ``rice_cooker``, ``warm_up``, ``blend``}; each mode has
-          its own ``data`` shape.
-
-        Plain strings are kept as-is and the server infers ``TTS`` (incl.
-        ``speed="soft"`` from ``Sanftrührstufe`` / ``Stufe sanft``),
-        ``INGREDIENT``, ``MODE/browning``, ``MODE/steaming`` and
-        ``MODE/dough`` (from ``Teigstufe`` / ``dough mode``) spans on
-        upload. The remaining MODE kinds (``turbo``, ``rice_cooker``,
-        ``warm_up``, ``blend``) must be supplied explicitly. See the
-        README's "Guided-cooking annotations" section for the full ``data``
-        schemas.
+        Plain strings are rewritten on upload into Cookidoo's canonical editor
+        format with icon glyphs and inferred annotations for ``TTS`` (incl.
+        ``Sanftrührstufe`` / ``Stufe Sanftrühren`` / ``Stufe sanft`` /
+        ``Linkslauf``), ``INGREDIENT`` (verbatim lines preferred, head-noun
+        fallback) and all seven ``MODE`` variants (``Teig kneten/2 Min.``,
+        ``Turbo/1 Sek.``, ``Pürieren/1 Min./Stufe 8``, ``Erwärmen/65°C/Stufe 1``,
+        ``[Reis kochen]``, ``Dampfgaren/20 Min./Stufe 1/im Varoma``,
+        ``Anbraten/10 Min./160°C/Leicht``). Call ``validate_recipe_quality``
+        afterwards to preview every detected setting, mode, ingredient link
+        and warning before uploading.
         """
         del ctx  # required-but-unused MCP tool argument
+        cleaned_steps: list[str | RecipeStep] = [
+            strip_step_list_marker(step) if isinstance(step, str) else step for step in steps
+        ]
         payload: dict[str, Any] = {
             "name": name,
             "ingredients": ingredients,
-            "steps": steps,
+            "steps": cleaned_steps,
             "servings": servings,
             "prep_minutes": prep_minutes,
             "total_minutes": total_minutes,
@@ -145,8 +150,16 @@ def register(mcp: MCPServer) -> None:
 
     @mcp.tool()
     async def validate_recipe_quality(ctx: ToolContext, draft: CustomRecipeDraft) -> QualityReport:
-        """Score a draft against the recipe quality bar without uploading."""
-        return get_context(ctx).scorer.score(draft)
+        """Score a draft against the quality bar and preview all detected annotations.
+
+        Uses the live mode catalog (falling back to the built-in snapshot) so
+        the returned ``annotations_preview`` shows the exact guided-cooking
+        settings, modes, linked/unlinked ingredients and warnings that upload
+        will produce.
+        """
+        app = get_context(ctx)
+        catalog = await app.session.get_mode_catalog()
+        return app.scorer.score(draft, catalog=catalog)
 
     @mcp.tool()
     async def upload_custom_recipe(
@@ -163,18 +176,16 @@ def register(mcp: MCPServer) -> None:
         Pass ``recipe_id`` to overwrite an existing custom recipe instead of
         creating a new one. The draft is the COMPLETE desired state (full
         replace): fetch the current recipe via ``get_custom_recipe_details``,
-        edit, and resubmit. Plain-text steps get their guided-cooking
-        annotations re-inferred on upload — original annotations are not
-        preserved unless supplied explicitly in the draft. Ingredient links
-        are inferred for every step without its own INGREDIENT annotation.
+        edit, and resubmit. To replace ONLY the steps while leaving ingredients,
+        times, hints and image untouched, use ``update_custom_recipe_steps``.
 
-        For draft construction, see ``generate_recipe_structure`` or the
-        README's "Guided-cooking annotations" section — every annotation
-        kind (TTS, INGREDIENT, all seven MODE variants) is accepted here
-        verbatim and forwarded upstream.
+        Plain-text steps are converted into Cookidoo's canonical editor format
+        (with Thermomix icon glyphs and TTS/MODE/INGREDIENT annotations) on
+        upload; explicit ``RecipeStep.annotations`` are forwarded verbatim.
         """
         app = get_context(ctx)
-        report = app.scorer.score(draft)
+        catalog = await app.session.get_mode_catalog()
+        report = app.scorer.score(draft, catalog=catalog)
         if not report.meets_bar and not force:
             raise QualityGateError(
                 (
@@ -189,6 +200,30 @@ def register(mcp: MCPServer) -> None:
         else:
             uploaded_id, url = await app.session.update_custom_recipe(recipe_id, draft)
         return UploadResult(recipe_id=uploaded_id, url=url, quality=report)
+
+    @mcp.tool()
+    async def update_custom_recipe_steps(
+        ctx: ToolContext,
+        recipe_id: str,
+        steps: Annotated[list[str | RecipeStep], Field(min_length=1)],
+        ingredients: list[str] | None = None,
+    ) -> StepUpdateResult:
+        """Replace ONLY the steps of an existing custom recipe, keeping all other fields intact.
+
+        Use this to add or fix Thermomix settings, modes and ingredient links on
+        a custom recipe without touching its name, ingredients, times, servings,
+        hints or photo. The recipe's device compatibility (TM6/TM7) and — when
+        ``ingredients`` is omitted — its current ingredient list are loaded
+        automatically from the platform, and modes are read live from the
+        recipe's editor page.
+        """
+        parsed_steps = [
+            RecipeStep(text=strip_step_list_marker(step)) if isinstance(step, str) else step
+            for step in steps
+        ]
+        return await get_context(ctx).session.update_custom_recipe_steps(
+            recipe_id, parsed_steps, ingredients=ingredients
+        )
 
     @mcp.tool()
     async def set_custom_recipe_image(

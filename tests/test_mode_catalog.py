@@ -162,17 +162,32 @@ async def test_session_falls_back_to_the_snapshot(
 ) -> None:
     session, _ = _session_reading(monkeypatch, settings, page)
 
-    assert await session.get_mode_catalog() == BUILTIN_CATALOG
+    catalog = await session.get_mode_catalog()
+    assert catalog.model_copy(update={"note": None}) == BUILTIN_CATALOG
+    assert catalog.note is not None
 
 
-async def test_session_without_own_recipes_uses_the_snapshot(
+async def test_session_without_own_recipes_uses_the_snapshot_then_refreshes_with_stub_id(
     monkeypatch: pytest.MonkeyPatch, settings: Settings
 ) -> None:
     session, requests = _session_reading(monkeypatch, settings, _page("editor_tm6.html"))
     monkeypatch.setattr(session, "list_custom_recipes", AsyncMock(return_value=[]))
 
-    assert await session.get_mode_catalog() == BUILTIN_CATALOG
+    first = await session.get_mode_catalog()
+    assert first.model_copy(update={"note": None}) == BUILTIN_CATALOG
+    assert first.note is not None
     assert requests == []
+
+    # Once a new stub exists, passing its recipe_id refreshes the cached fallback.
+    live = await session.get_mode_catalog(recipe_id="new-stub-1")
+    assert live.source == "live"
+    assert live.note is None
+    assert requests == [
+        (
+            "https://cookidoo.de/created-recipes/de-DE/new-stub-1/edit/ingredients-and-preparation-steps",
+            "text/html",
+        )
+    ]
 
 
 async def test_china_market_uses_the_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -181,5 +196,41 @@ async def test_china_market_uses_the_snapshot(monkeypatch: pytest.MonkeyPatch) -
     )
     session, requests = _session_reading(monkeypatch, china, _page("editor_tm6.html"))
 
-    assert await session.get_mode_catalog() == BUILTIN_CATALOG
+    catalog = await session.get_mode_catalog()
+    assert catalog.model_copy(update={"note": None}) == BUILTIN_CATALOG
+    assert catalog.note is not None
     assert requests == []
+
+
+def test_available_modes_includes_tts_rules_and_localized_limits() -> None:
+    french = BUILTIN_CATALOG.model_copy(
+        update={
+            "steaming_accessories": {
+                "Varoma": "dans le Varoma",
+                "SimmeringBasket": "dans le panier",
+            },
+            "browning_powers": {"Gentle": "Doux", "Intense": "Intense"},
+            "labels": {
+                "minutes": "min",
+                "seconds": "sec",
+                "speed": "vitesse",
+                "varoma": "Varoma",
+            },
+            "source": "live",
+        }
+    )
+
+    tm6 = available_modes(french, EditorVariant.TM6)
+    tm7 = available_modes(french, EditorVariant.TM7)
+
+    assert tm6.varoma_as_tts is True
+    assert tm7.varoma_as_tts is False
+    assert "120" in tm6.tts_temperatures
+    assert "160" not in tm6.tts_temperatures
+    assert tm6.max_heating_speed == 6.0
+    steaming = next(m for m in tm7.modes if m.name == "steaming")
+    assert "dans le Varoma" in steaming.example
+    assert "dans le panier" in steaming.limits
+    browning = next(m for m in tm7.modes if m.name == "browning")
+    assert "Doux" in browning.example
+    assert "Intense" in browning.limits

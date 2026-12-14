@@ -10,12 +10,37 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
+keywords = [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "thermomix",
+    "cookidoo",
+    "cookidough",
+    "tm6",
+    "tm7",
+    "claude",
+    "recipes",
+    "meal-planning",
+    "shopping-list",
+    "guided-cooking",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Home Automation",
+]
 dependencies = [
     # Capped: 2.0 removed `mcp.server.fastmcp` outright, so an unbounded
     # range breaks fresh installs on every major.
     "mcp[cli]>=2,<3",
-    # Capped: 0.18 replaced cookie persistence with `save_token`/`load_token`.
-    "cookidoo-api>=0.18,<0.19",
+    # 0.19+ adds resolved custom recipes in calendar weeks and updated recipe types.
+    "cookidoo-api>=0.19",
     "aiohttp>=3.9",
     "pydantic>=2.7",
     "pydantic-settings>=2.4",
@@ -37,9 +62,10 @@ dev = [
 cookidough-mcp = "cookidough_mcp.__main__:main"
 
 [project.urls]
-Repository = "https://github.com/Poket-Jony/cookidough-mcp"
-Issues = "https://github.com/Poket-Jony/cookidough-mcp/issues"
-Documentation = "https://github.com/Poket-Jony/cookidough-mcp#readme"
+Homepage = "https://github.com/tobilektri/cookidough-mcp"
+Repository = "https://github.com/tobilektri/cookidough-mcp"
+Issues = "https://github.com/tobilektri/cookidough-mcp/issues"
+Documentation = "https://github.com/tobilektri/cookidough-mcp#readme"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cookidough_mcp"]

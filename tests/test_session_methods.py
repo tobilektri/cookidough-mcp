@@ -1884,3 +1884,336 @@ def test_feed_item_to_dto_keeps_zero_ratings() -> None:
     assert dto is not None
     assert dto.rating == 0.0
     assert dto.number_of_ratings == 0
+
+
+def test_is_custom_recipe_id_and_split_recipe_ids() -> None:
+    from cookidough_mcp.session import is_custom_recipe_id, split_recipe_ids
+
+    ulid_upper = "01K2ABC3DEF4GHJ5KMN6PQR7ST"
+    ulid_lower = "01k2abc3def4ghj5kmn6pqr7st"
+    assert is_custom_recipe_id(ulid_upper) is True
+    assert is_custom_recipe_id(ulid_lower) is True
+    assert is_custom_recipe_id("r123456") is False
+    # Contains forbidden Crockford Base32 letter 'I'
+    assert is_custom_recipe_id("01I2ABC3DEF4GHJ5KMN6PQR7ST") is False
+    # Wrong length
+    assert is_custom_recipe_id("01K2ABC3DEF4GHJ5KMN6PQR7S") is False
+
+    catalogue, custom = split_recipe_ids(["r1", ulid_upper, "r2", ulid_lower])
+    assert catalogue == ["r1", "r2"]
+    assert custom == [ulid_upper, ulid_upper]
+
+
+async def test_get_custom_recipe_details_maps_hints_and_instruction_objects(
+    patched_session: tuple[CookidoughSession, Any],
+) -> None:
+    session, fake = patched_session
+    fake.get_custom_recipe = AsyncMock(
+        return_value=_NS(
+            id="cr1",
+            name="Curry",
+            url="https://cookidoo.de/created-recipes/de-DE/cr1",
+            serving_size=4,
+            active_time=600,
+            total_time=1200,
+            tools=["TM6"],
+            ingredients=["200 g Reis"],
+            instructions=[
+                _NS(text="Reis waschen."),
+                "10 Min./100°C/Stufe 1 kochen.",
+            ],
+            hints=["Schmeckt auch mit Basmatireis.", ""],
+            thumbnail=None,
+            image=None,
+        )
+    )
+
+    details = await session.get_custom_recipe_details("cr1")
+
+    assert details.instructions == ["Reis waschen.", "10 Min./100°C/Stufe 1 kochen."]
+    assert details.hints == ["Schmeckt auch mit Basmatireis."]
+
+
+def test_custom_recipe_item_to_dto_extracts_tools() -> None:
+    from cookidough_mcp.session import _custom_recipe_item_to_dto
+
+    dto = _custom_recipe_item_to_dto(
+        {
+            "recipeId": "cr1",
+            "recipeContent": {
+                "name": "Brot",
+                "tool": ["TM6", "TM7"],
+                "totalTime": 1800,
+            },
+        }
+    )
+    assert dto is not None
+    assert dto.tools == ["TM6", "TM7"]
+
+
+async def test_update_custom_recipe_steps_patches_only_instructions_and_returns_preview(
+    monkeypatch: pytest.MonkeyPatch, settings: Any
+) -> None:
+    from cookidough_mcp.models import CustomRecipeDetails
+
+    session, calls, _ = _interaction_session(monkeypatch, settings)
+    monkeypatch.setattr(
+        session,
+        "get_custom_recipe_details",
+        AsyncMock(
+            return_value=CustomRecipeDetails(
+                id="cr42",
+                name="Curry",
+                url="https://cookidoo.de/created-recipes/de-DE/cr42",
+                serving_size=4,
+                active_time_seconds=600,
+                total_time_seconds=1800,
+                tools=["TM7"],
+                ingredients=["1 Zwiebel", "200 g Kokosmilch"],
+                instructions=["Alter Schritt"],
+            )
+        ),
+    )
+    catalog_calls: list[str | None] = []
+    from cookidough_mcp.mode_catalog import BUILTIN_CATALOG
+
+    async def _fake_catalog(recipe_id: str | None = None, *, refresh: bool = False) -> Any:
+        catalog_calls.append(recipe_id)
+        return BUILTIN_CATALOG
+
+    monkeypatch.setattr(session, "get_mode_catalog", _fake_catalog)
+
+    result = await session.update_custom_recipe_steps(
+        "cr42",
+        [
+            RecipeStep(text="1 Zwiebel 5 Sek./Stufe 5 zerkleinern."),
+            RecipeStep(text="Kokosmilch zugeben; 10 Min./100°C/Stufe 1 köcheln."),
+        ],
+    )
+
+    assert catalog_calls == ["cr42"]
+    assert result.recipe_id == "cr42"
+    assert result.step_count == 2
+    assert result.editor_variant == "TM7"
+    assert len(result.annotations_preview.steps) == 2
+    assert result.annotations_preview.steps[0].settings == ["5 Sek./Stufe 5"]
+    assert result.annotations_preview.steps[0].linked_ingredients == ["1 Zwiebel"]
+
+    assert len(calls) == 1
+    method, url, body = calls[0]
+    assert method == "PATCH"
+    assert url == "https://cookidoo.de/created-recipes/de-DE/cr42"
+    assert set(body.keys()) == {"instructions"}
+    assert len(body["instructions"]) == 2
+    assert "\uff1b" in body["instructions"][1]["text"]
+    assert ";" not in body["instructions"][1]["text"]
+
+
+async def test_update_custom_recipe_steps_china_sends_six_field_payload(
+    monkeypatch: pytest.MonkeyPatch, settings: Any
+) -> None:
+    from cookidough_mcp.mode_catalog import BUILTIN_CATALOG
+    from cookidough_mcp.models import CustomRecipeDetails
+
+    china_settings = settings.model_copy(update={"country": "cn", "language": "zh-Hans"})
+    session, calls, _ = _interaction_session(monkeypatch, china_settings)
+    monkeypatch.setattr(
+        session,
+        "get_custom_recipe_details",
+        AsyncMock(
+            return_value=CustomRecipeDetails(
+                id="cr99",
+                name="Noodles",
+                url="https://cookidoo.com.cn/created-recipes/zh-Hans/cr99",
+                serving_size=2,
+                active_time_seconds=300,
+                total_time_seconds=900,
+                tools=["TM6"],
+                ingredients=["200 g Noodles"],
+                instructions=["Old"],
+            )
+        ),
+    )
+    monkeypatch.setattr(session, "get_mode_catalog", AsyncMock(return_value=BUILTIN_CATALOG))
+
+    await session.update_custom_recipe_steps(
+        "cr99",
+        [RecipeStep(text="Boil 5 min / 100 °C / speed 1.")],
+    )
+
+    assert len(calls) == 1
+    _, _, body = calls[0]
+    expected_keys = {"name", "ingredients", "instructions", "yield", "tools", "recipeMetadata"}
+    assert set(body.keys()) == expected_keys
+    assert body["name"] == "Noodles"
+    assert body["yield"] == {"value": 2, "unitText": "portion"}
+    assert body["tools"] == ["TM6"]
+    assert body["recipeMetadata"] == {"requiresAnnotationsCheck": False}
+
+
+async def test_update_custom_recipe_steps_rejects_invalid_explicit_annotation(
+    monkeypatch: pytest.MonkeyPatch, settings: Any
+) -> None:
+    from cookidough_mcp.annotation_models import (
+        TemperatureData,
+        TtsAnnotation,
+        TtsAnnotationData,
+    )
+    from cookidough_mcp.mode_catalog import BUILTIN_CATALOG
+    from cookidough_mcp.models import CustomRecipeDetails
+
+    session, calls, _ = _interaction_session(monkeypatch, settings)
+    monkeypatch.setattr(
+        session,
+        "get_custom_recipe_details",
+        AsyncMock(
+            return_value=CustomRecipeDetails(
+                id="cr42",
+                name="Curry",
+                url="https://cookidoo.de/created-recipes/de-DE/cr42",
+                tools=["TM6"],
+                ingredients=["Wasser"],
+            )
+        ),
+    )
+    monkeypatch.setattr(session, "get_mode_catalog", AsyncMock(return_value=BUILTIN_CATALOG))
+
+    bad_step = RecipeStep(
+        text="5 Min./100°C/Stufe 8 kochen.",
+        annotations=[
+            TtsAnnotation(
+                offset=0,
+                length=20,
+                data=TtsAnnotationData(
+                    time=300, temperature=TemperatureData(value="100"), speed="8"
+                ),
+            )
+        ],
+    )
+
+    with pytest.raises(ValueError, match="speed"):
+        await session.update_custom_recipe_steps("cr42", [bad_step])
+    assert calls == []
+
+
+async def test_get_calendar_week_resolves_custom_recipes_and_coerces_times(
+    patched_session: tuple[CookidoughSession, Any],
+) -> None:
+    session, fake = patched_session
+    fake.get_recipes_in_calendar_week = AsyncMock(
+        return_value=[
+            _NS(
+                id="2026-06-01",
+                title="Monday",
+                recipes=[
+                    _NS(
+                        id="r1",
+                        name="Pasta",
+                        total_time="1200.0",
+                        url="https://cookidoo.de/recipes/r1",
+                        thumbnail=None,
+                        image=None,
+                        is_custom=False,
+                    ),
+                    _NS(
+                        id="01K2ABC3DEF4GHJ5KMN6PQR7ST",
+                        name="My Curry",
+                        total_time=1800,
+                        url="https://cookidoo.de/created-recipes/de-DE/01K2ABC3DEF4GHJ5KMN6PQR7ST",
+                        thumbnail=None,
+                        image=None,
+                        is_custom=True,
+                    ),
+                ],
+                customer_recipe_ids=["01K2ABC3DEF4GHJ5KMN6PQR7ST"],
+            )
+        ]
+    )
+
+    days = await session.get_calendar_week(date(2026, 6, 1))
+
+    fake.get_recipes_in_calendar_week.assert_awaited_once_with(
+        date(2026, 6, 1), resolve_custom_recipes=True
+    )
+    assert days[0].recipes[0].total_time_seconds == 1200
+    assert days[0].recipes[0].is_custom is False
+    assert days[0].recipes[1].is_custom is True
+    assert days[0].custom_recipe_ids == ["01K2ABC3DEF4GHJ5KMN6PQR7ST"]
+
+
+async def test_add_calendar_range_routes_resolved_custom_recipes_separately(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_session: tuple[CookidoughSession, Any],
+) -> None:
+    from cookidough_mcp.models import CalendarDay, CalendarRecipe
+
+    session, _ = patched_session
+    custom_ulid = "01K2ABC3DEF4GHJ5KMN6PQR7ST"
+
+    async def _get_week(_day: date) -> list[CalendarDay]:
+        return [
+            CalendarDay(
+                id="2026-06-01",
+                title="Monday",
+                recipes=[
+                    CalendarRecipe(
+                        id="r1",
+                        name="Pasta",
+                        url="https://cookidoo.de/recipes/r1",
+                        is_custom=False,
+                    ),
+                    CalendarRecipe(
+                        id=custom_ulid,
+                        name="My Curry",
+                        url=f"https://cookidoo.de/created-recipes/de-DE/{custom_ulid}",
+                        is_custom=True,
+                    ),
+                ],
+                custom_recipe_ids=[custom_ulid],
+            )
+        ]
+
+    monkeypatch.setattr(session, "get_calendar_week", _get_week)
+    add_recipes = AsyncMock(return_value=3)
+    add_custom = AsyncMock(return_value=4)
+    monkeypatch.setattr(session, "add_recipes_to_shopping_list", add_recipes)
+    monkeypatch.setattr(session, "add_custom_recipes_to_shopping_list", add_custom)
+
+    summary = await session.add_calendar_range_to_shopping_list(date(2026, 6, 1), date(2026, 6, 1))
+
+    assert summary.recipe_ids == ["r1"]
+    assert summary.custom_recipe_ids == [custom_ulid]
+    assert summary.item_count == 7
+    add_recipes.assert_awaited_once_with(["r1"])
+    add_custom.assert_awaited_once_with([custom_ulid])
+
+
+async def test_search_recipes_empty_query_pagination_and_url(
+    monkeypatch: pytest.MonkeyPatch, settings: Any
+) -> None:
+    from contextlib import asynccontextmanager
+
+    session = CookidoughSession(settings)
+    fake_client = _NS(
+        localization=_NS(url="https://cookidoo.de", language="de-DE", country_code="de")
+    )
+    monkeypatch.setattr(session, "_ensure_logged_in", AsyncMock(return_value=fake_client))
+
+    captured: dict[str, Any] = {}
+
+    @asynccontextmanager
+    async def _fake_authed_http(method: str, url: str, json_body: Any = None) -> Any:
+        captured["url"] = url
+        yield _NS()
+
+    monkeypatch.setattr(session, "_authed_http", _fake_authed_http)
+    monkeypatch.setattr(
+        "cookidough_mcp.session._parse_json",
+        AsyncMock(return_value={"data": [{"id": "r999", "title": "Brot"}]}),
+    )
+
+    results = await session.search_recipes("", limit=10, page=2)
+
+    assert "query=" not in captured["url"]
+    assert "page=2" in captured["url"]
+    assert results[0].url == "https://cookidoo.de/recipes/recipe/de-DE/r999"
