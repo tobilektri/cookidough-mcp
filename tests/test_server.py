@@ -38,6 +38,7 @@ _EXPECTED_TOOL_NAMES = frozenset(
         "generate_recipe_structure",
         "validate_recipe_quality",
         "upload_custom_recipe",
+        "update_custom_recipe_steps",
         "list_custom_recipes",
         "delete_custom_recipe",
         "import_web_recipe",
@@ -104,7 +105,7 @@ async def test_build_server_registers_resources_and_prompts(settings: Settings) 
     resource_uris = {str(r.uri) for r in await mcp.list_resources()}
     prompt_names = {p.name for p in await mcp.list_prompts()}
     assert resource_uris == _EXPECTED_RESOURCE_URIS
-    assert prompt_names == {"plan_week", "cook_from_pantry"}
+    assert prompt_names == {"plan_week", "cook_from_pantry", "create_custom_recipe"}
 
 
 async def test_shopping_list_resource_serializes_session_state(
@@ -168,3 +169,12 @@ def test_plan_week_prompt_embeds_constraints(settings: Settings) -> None:
     pantry = get_prompt_fn(mcp, "cook_from_pantry")(ingredients="rice, tomato")
     assert "rice, tomato" in pantry
     assert "suggest_recipes_from_ingredients" in pantry
+
+    custom = get_prompt_fn(mcp, "create_custom_recipe")(
+        dish="Gemüse-Curry", servings=4, device="TM7", language="German"
+    )
+    assert "Gemüse-Curry" in custom
+    assert "TM7" in custom
+    assert "get_thermomix_modes" in custom
+    assert "validate_recipe_quality" in custom
+    assert "upload_custom_recipe" in custom

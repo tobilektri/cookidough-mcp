@@ -37,7 +37,7 @@ from cookidoo_api.exceptions import (
     CookidooRequestException,
 )
 
-from .annotation_models import StepAnnotation, StepAnnotationType
+from .annotation_models import StepAnnotation
 from .annotations import AnnotationInferrer
 from .china_client import CHINA_LOCALIZATION, ChinaClient
 from .constants import (
@@ -53,7 +53,14 @@ from .constants import (
     RECIPE_FETCH_CONCURRENCY,
     SUGGEST_MIN_INGREDIENT_LENGTH,
     SUGGEST_SEARCH_CANDIDATE_FACTOR,
+    DeviceModel,
 )
+from .editor_format import (
+    build_annotation_preview,
+    normalize_editor_text,
+    render_step_for_upload,
+)
+from .editor_rules import EditorVariant, annotation_problem, editor_variant
 from .errors import AuthenticationError, NotFoundError, SessionClosedError, UpstreamApiError
 from .mode_catalog import BUILTIN_CATALOG, parse_editor_html
 from .models import (
@@ -88,6 +95,7 @@ from .models import (
     ShoppingList,
     ShoppingListItem,
     ShoppingListRecipe,
+    StepUpdateResult,
     Subscription,
     UserProfile,
 )
@@ -173,6 +181,12 @@ class CookidoughSessionProtocol(Protocol):
     async def update_custom_recipe(
         self, recipe_id: str, draft: CustomRecipeDraft
     ) -> tuple[str, str]: ...
+    async def update_custom_recipe_steps(
+        self,
+        recipe_id: str,
+        steps: list[RecipeStep],
+        ingredients: list[str] | None = None,
+    ) -> StepUpdateResult: ...
     async def set_custom_recipe_image(
         self, recipe_id: str, image_source: str
     ) -> CustomRecipeImageResult: ...
@@ -193,9 +207,10 @@ class CookidoughSessionProtocol(Protocol):
     ) -> list[ShoppingListItem]: ...
     async def search_recipes(
         self,
-        query: str,
+        query: str = "",
         limit: int = 10,
         *,
+        page: int = 0,
         max_total_minutes: int | None = None,
         difficulty: str | None = None,
         categories: list[str] | None = None,
@@ -735,7 +750,9 @@ class CookidoughSession:
         await self._run(lambda c: c.clear_shopping_list())
 
     async def get_calendar_week(self, day: date) -> list[CalendarDay]:
-        days = await self._run(lambda c: c.get_recipes_in_calendar_week(day))
+        days = await self._run(
+            lambda c: c.get_recipes_in_calendar_week(day, resolve_custom_recipes=True)
+        )
         return [_calendar_to_dto(d) for d in days]
 
     async def add_recipes_to_calendar(self, day: date, recipe_ids: list[str]) -> CalendarDay:
@@ -831,9 +848,10 @@ class CookidoughSession:
 
     async def search_recipes(
         self,
-        query: str,
+        query: str = "",
         limit: int = 10,
         *,
+        page: int = 0,
         max_total_minutes: int | None = None,
         difficulty: str | None = None,
         categories: list[str] | None = None,
@@ -846,12 +864,10 @@ class CookidoughSession:
         sort_by: str | None = None,
     ) -> list[RecipeSearchResult]:
         limit = max(1, min(limit, 50))
+        page = max(0, page)
         client = await self._ensure_logged_in()
         localization = client.localization
         origin = _localization_origin(localization.url)
-        # The platform's search API isn't exposed by cookidoo-api, but the
-        # public web app hits the same /search/{language} endpoint.
-        #
         # Encoding discipline: language goes into the path so reserved chars
         # MUST be percent-encoded (``safe=""``). The query parameters use
         # ``quote_plus`` so a literal ``+`` survives the round-trip — without
@@ -859,11 +875,15 @@ class CookidoughSession:
         # the upstream decodes ``+`` as a space.
         language_path = quote(localization.language, safe="")
         query_params: dict[str, Any] = {
-            "query": query,
             "context": "recipes",
             "countries": localization.country_code,
             "limit": limit,
         }
+        cleaned_query = query.strip()
+        if cleaned_query:
+            query_params["query"] = cleaned_query
+        if page > 0:
+            query_params["page"] = page
         # Filter params mirror the web app's /search query string:
         # totalTime in seconds, list values comma-joined, unset filters
         # omitted entirely.
@@ -894,7 +914,11 @@ class CookidoughSession:
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, list):
             return []
-        return [item for item in (_search_item_to_dto(raw) for raw in data) if item is not None]
+        return [
+            item
+            for item in (_search_item_to_dto(raw, origin, language_path) for raw in data)
+            if item is not None
+        ]
 
     async def suggest_recipes_from_ingredients(
         self,
@@ -1003,7 +1027,10 @@ class CookidoughSession:
             if not start <= day_date <= end:
                 continue
             for recipe in calendar_day.recipes:
-                recipe_ids.setdefault(recipe.id, None)
+                if recipe.is_custom:
+                    custom_ids.setdefault(recipe.id, None)
+                else:
+                    recipe_ids.setdefault(recipe.id, None)
             for custom_id in calendar_day.custom_recipe_ids:
                 custom_ids.setdefault(custom_id, None)
 
@@ -1065,37 +1092,62 @@ class CookidoughSession:
         page_results = await asyncio.gather(*(_page(i) for i in range(pages)))
         return [item for page in page_results for item in page]
 
-    async def get_mode_catalog(self) -> ModeCatalog:
+    async def get_mode_catalog(
+        self, recipe_id: str | None = None, *, refresh: bool = False
+    ) -> ModeCatalog:
         """Read the modes the recipe editor offers; the built-in snapshot as fallback.
 
         The editor page of any own recipe carries the settings dialog. The result
-        is cached for ``MODE_CATALOG_TTL_SECONDS``; the mainland-China deployment
-        has a different editor and always gets the snapshot.
+        is cached for ``MODE_CATALOG_TTL_SECONDS``; passing ``recipe_id`` after
+        creating a new stub refreshes a previously cached fallback snapshot. The
+        mainland-China deployment has a different editor and always gets the
+        snapshot.
         """
         now = time.monotonic()
         if (
-            self._mode_catalog is not None
+            not refresh
+            and self._mode_catalog is not None
             and now - self._mode_catalog_loaded_at < MODE_CATALOG_TTL_SECONDS
+            and (self._mode_catalog.source == "live" or recipe_id is None)
         ):
             return self._mode_catalog
-        catalog = BUILTIN_CATALOG
-        if not self._settings.is_china_market:
+        if self._settings.is_china_market:
+            catalog = BUILTIN_CATALOG.model_copy(
+                update={"note": "Mainland-China editor uses the built-in mode snapshot."}
+            )
+        else:
             try:
-                catalog = await self._fetch_mode_catalog() or BUILTIN_CATALOG
+                fetched = await self._fetch_mode_catalog(recipe_id)
+                if fetched is not None:
+                    catalog = fetched
+                else:
+                    catalog = BUILTIN_CATALOG.model_copy(
+                        update={
+                            "note": (
+                                "No own recipes yet to read the live editor dialog; "
+                                "using the built-in snapshot. Uploading will read the live catalog."
+                            )
+                        }
+                    )
             except Exception as e:
                 # The catalog only refines inference; it must never block an
                 # upload, whatever the page or the network does.
                 _LOGGER.warning("Reading the mode catalog failed, using the snapshot: %s", e)
+                catalog = BUILTIN_CATALOG.model_copy(
+                    update={"note": f"Could not read the live mode catalog ({e}); using snapshot."}
+                )
         self._mode_catalog, self._mode_catalog_loaded_at = catalog, now
         return catalog
 
-    async def _fetch_mode_catalog(self) -> ModeCatalog | None:
-        recipes = await self.list_custom_recipes()
-        if not recipes:
-            return None
+    async def _fetch_mode_catalog(self, recipe_id: str | None = None) -> ModeCatalog | None:
+        target_id = recipe_id
+        if target_id is None:
+            recipes = await self.list_custom_recipes()
+            if not recipes:
+                return None
+            target_id = recipes[0].recipe_id
         url = (
-            f"{await self._custom_recipes_url()}/{recipes[0].recipe_id}"
-            "/edit/ingredients-and-preparation-steps"
+            f"{await self._custom_recipes_url()}/{target_id}/edit/ingredients-and-preparation-steps"
         )
         async with self._authed_http("GET", url, accept="text/html") as response:
             html = await response.text()
@@ -1203,6 +1255,92 @@ class CookidoughSession:
         public_url = await self._custom_recipe_public_url(recipe_id)
         return recipe_id, public_url
 
+    async def update_custom_recipe_steps(
+        self,
+        recipe_id: str,
+        steps: list[RecipeStep],
+        ingredients: list[str] | None = None,
+    ) -> StepUpdateResult:
+        """Replace only the instructions of an existing custom recipe.
+
+        Fetches the recipe's current device tools (and ingredients when not
+        explicitly provided) plus the live mode catalog from the recipe's
+        editor page, then sends a partial PATCH with ``{"instructions": ...}``
+        so all other fields (name, ingredients, times, hints, photo) remain
+        untouched. On the mainland-China deployment the six-field editor body
+        is preserved from the fetched recipe.
+        """
+        if not steps:
+            raise ValueError("At least one step is required.")
+        details = await self.get_custom_recipe_details(recipe_id)
+        allowed_models: tuple[DeviceModel, ...] = ("TM7", "TM6", "TM5")
+        effective_tools: list[DeviceModel] = [
+            model for model in allowed_models if model in details.tools
+        ] or ["TM6"]
+        variant = editor_variant(effective_tools)
+        catalog = await self.get_mode_catalog(recipe_id=recipe_id, refresh=True)
+
+        for index, step in enumerate(steps):
+            for annotation in step.annotations:
+                problem = annotation_problem(annotation, variant, catalog)
+                if problem is not None:
+                    span = step.text[annotation.offset : annotation.offset + annotation.length]
+                    raise ValueError(f"Step {index}, annotation on {span!r}: {problem}.")
+
+        effective_ingredients = (
+            list(ingredients) if ingredients is not None else list(details.ingredients)
+        )
+        inferrer = AnnotationInferrer.for_tools(effective_tools, catalog)
+        instructions = [
+            _step_to_payload(step, effective_ingredients, inferrer, catalog) for step in steps
+        ]
+        body: dict[str, Any]
+        if self._settings.is_china_market:
+            body = ChinaClient.update_payload(
+                {
+                    "name": details.name,
+                    "tools": effective_tools,
+                    "yield": {"value": details.serving_size or 4, "unitText": "portion"},
+                    "ingredients": [
+                        {"type": "INGREDIENT", "text": normalize_editor_text(item)}
+                        for item in effective_ingredients
+                    ],
+                    "instructions": instructions,
+                    "recipeMetadata": {"requiresAnnotationsCheck": False},
+                }
+            )
+        else:
+            body = {"instructions": instructions}
+
+        url = f"{await self._custom_recipes_url()}/{quote(recipe_id, safe='')}"
+        try:
+
+            async def _send_patch() -> None:
+                async with self._authed_http("PATCH", url, json_body=body) as response:
+                    await response.read()
+
+            await asyncio.wait_for(_send_patch(), timeout=CUSTOM_RECIPE_OPERATION_TIMEOUT_SECONDS)
+        except TimeoutError as e:
+            raise UpstreamApiError(
+                f"Custom recipe step update timed out after "
+                f"{CUSTOM_RECIPE_OPERATION_TIMEOUT_SECONDS:.0f} s."
+            ) from e
+
+        preview_draft = CustomRecipeDraft.model_construct(
+            name=details.name or recipe_id,
+            ingredients=effective_ingredients,
+            steps=steps,
+            tools=effective_tools,
+        )
+        preview = build_annotation_preview(preview_draft, catalog)
+        return StepUpdateResult(
+            recipe_id=recipe_id,
+            url=details.url or await self._custom_recipe_public_url(recipe_id),
+            step_count=len(steps),
+            editor_variant="TM7" if variant is EditorVariant.TM7 else "TM6",
+            annotations_preview=preview,
+        )
+
     async def set_custom_recipe_image(
         self, recipe_id: str, image_source: str
     ) -> CustomRecipeImageResult:
@@ -1300,8 +1438,9 @@ class CookidoughSession:
 
     async def _patch_custom_recipe(self, recipe_id: str, draft: CustomRecipeDraft) -> None:
         url = f"{await self._custom_recipes_url()}/{recipe_id}"
-        inferrer = AnnotationInferrer.for_tools(draft.tools, await self.get_mode_catalog())
-        payload = _draft_to_payload(draft, inferrer)
+        catalog = await self.get_mode_catalog(recipe_id=recipe_id)
+        inferrer = AnnotationInferrer.for_tools(draft.tools, catalog)
+        payload = _draft_to_payload(draft, inferrer, catalog)
         if self._settings.is_china_market:
             payload = ChinaClient.update_payload(payload)
         async with self._authed_http("PATCH", url, json_body=payload) as response:
@@ -1712,6 +1851,21 @@ async def _cancelling_task_group() -> AsyncIterator[asyncio.TaskGroup]:
         raise failures.exceptions[0] from None
 
 
+def _coerce_hints(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(h).strip() for h in raw if str(h).strip()]
+    if isinstance(raw, str):
+        return [line.strip() for line in raw.splitlines() if line.strip()]
+    return []
+
+
+def _custom_instruction_text(instruction: Any) -> str:
+    if isinstance(instruction, str):
+        return instruction
+    text = getattr(instruction, "text", None)
+    return text if isinstance(text, str) else ""
+
+
 def _custom_recipe_to_dto(recipe: Any, language: str) -> CustomRecipeDetails:
     return CustomRecipeDetails(
         id=recipe.id,
@@ -1722,7 +1876,11 @@ def _custom_recipe_to_dto(recipe: Any, language: str) -> CustomRecipeDetails:
         total_time_seconds=recipe.total_time,
         tools=list(recipe.tools),
         ingredients=list(recipe.ingredients),
-        instructions=[plain_step_text(text, language) for text in recipe.instructions],
+        instructions=[
+            plain_step_text(_custom_instruction_text(step), language)
+            for step in recipe.instructions
+        ],
+        hints=_coerce_hints(getattr(recipe, "hints", None)),
         thumbnail=recipe.thumbnail,
         image=recipe.image,
     )
@@ -1753,30 +1911,48 @@ def _collection_to_dto(collection: Any) -> CollectionSummary:
     )
 
 
+def _coerce_calendar_time(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(float(value))
+        except ValueError:
+            return _parse_duration_seconds(value)
+    return None
+
+
 def _calendar_to_dto(day: Any) -> CalendarDay:
+    recipes = [
+        CalendarRecipe(
+            id=r.id,
+            name=r.name,
+            total_time_seconds=_coerce_calendar_time(r.total_time),
+            url=r.url,
+            thumbnail=r.thumbnail,
+            image=r.image,
+            is_custom=bool(getattr(r, "is_custom", False)),
+        )
+        for r in day.recipes
+    ]
+    # Upstream calls these "customer_recipe_ids" (the platform's own typo for
+    # "custom"). Keep custom_recipe_ids populated alongside resolved custom
+    # recipes in ``recipes`` so callers using either field stay in sync.
+    raw_custom_ids = list(
+        getattr(day, "customer_recipe_ids", None) or getattr(day, "custom_recipe_ids", None) or []
+    )
+    merged_custom_ids = list(
+        dict.fromkeys([*raw_custom_ids, *(r.id for r in recipes if r.is_custom)])
+    )
     return CalendarDay(
         id=day.id,
         title=day.title,
-        recipes=[
-            CalendarRecipe(
-                id=r.id,
-                name=r.name,
-                total_time_seconds=r.total_time,
-                url=r.url,
-                thumbnail=r.thumbnail,
-                image=r.image,
-            )
-            for r in day.recipes
-        ],
-        # Upstream calls these "customer_recipe_ids" (the platform's own typo for
-        # "custom"). We expose them under the corrected name in our DTO and
-        # also accept the corrected upstream name in case the platform ever fixes
-        # the typo on their side without an announcement.
-        custom_recipe_ids=list(
-            getattr(day, "customer_recipe_ids", None)
-            or getattr(day, "custom_recipe_ids", None)
-            or []
-        ),
+        recipes=recipes,
+        custom_recipe_ids=merged_custom_ids,
     )
 
 
@@ -1855,7 +2031,9 @@ def _recipe_images_from_payload(payload: Any) -> list[RecipeImage]:
     return images
 
 
-def _search_item_to_dto(item: Any) -> RecipeSearchResult | None:
+def _search_item_to_dto(
+    item: Any, origin: str | None = None, language_path: str | None = None
+) -> RecipeSearchResult | None:
     if not isinstance(item, dict):
         return None
     recipe_id = item.get("id")
@@ -1866,9 +2044,17 @@ def _search_item_to_dto(item: Any) -> RecipeSearchResult | None:
         # A search hit with no usable title would surface as a blank entry
         # to the LLM. Dropping it is safer than passing an empty string up.
         return None
+    raw_url = item.get("url")
+    if isinstance(raw_url, str) and raw_url:
+        recipe_url: str | None = raw_url
+    elif origin and language_path:
+        recipe_url = f"{origin}/recipes/recipe/{language_path}/{quote(recipe_id, safe='')}"
+    else:
+        recipe_url = None
     return RecipeSearchResult(
         id=recipe_id,
         name=name,
+        url=recipe_url,
         rating=_coerce_number(item.get("rating")),
         number_of_ratings=_coerce_int(item.get("numberOfRatings")),
         total_time_seconds=_parse_duration_seconds(item.get("totalTime")),
@@ -2101,12 +2287,15 @@ def _custom_recipe_item_to_dto(item: Any) -> CustomRecipeSummary | None:
     yield_block = content.get("recipeYield")
     yield_block = yield_block if isinstance(yield_block, dict) else {}
     name = content.get("name")
+    raw_tools = content.get("tool") or content.get("tools") or []
+    tools = [t for t in raw_tools if isinstance(t, str)] if isinstance(raw_tools, list) else []
     return CustomRecipeSummary(
         recipe_id=recipe_id,
         name=name if isinstance(name, str) else "",
         created_at=item.get("createdAt"),
         total_time_seconds=_parse_duration_seconds(content.get("totalTime")),
         servings=yield_block.get("value"),
+        tools=tools,
     )
 
 
@@ -2163,10 +2352,12 @@ def _redact_error_body(body: str) -> str:
 
 
 def _draft_to_payload(
-    draft: CustomRecipeDraft, inferrer: AnnotationInferrer | None = None
+    draft: CustomRecipeDraft,
+    inferrer: AnnotationInferrer | None = None,
+    catalog: ModeCatalog = BUILTIN_CATALOG,
 ) -> dict[str, Any]:
     annotation_inferrer = (
-        inferrer if inferrer is not None else AnnotationInferrer.for_tools(draft.tools)
+        inferrer if inferrer is not None else AnnotationInferrer.for_tools(draft.tools, catalog)
     )
     # No image keys: the PATCH endpoint leaves omitted fields untouched
     # (verified live), so an update never wipes a previously uploaded photo.
@@ -2181,9 +2372,13 @@ def _draft_to_payload(
         # at construction time so ``cookTime`` is always non-negative.
         "cookTime": (draft.total_minutes - draft.prep_minutes) * 60,
         "totalTime": draft.total_minutes * 60,
-        "ingredients": [{"type": "INGREDIENT", "text": item} for item in draft.ingredients],
+        "ingredients": [
+            {"type": "INGREDIENT", "text": normalize_editor_text(item)}
+            for item in draft.ingredients
+        ],
         "instructions": [
-            _step_to_payload(step, draft.ingredients, annotation_inferrer) for step in draft.steps
+            _step_to_payload(step, draft.ingredients, annotation_inferrer, catalog)
+            for step in draft.steps
         ],
         "hints": "\n".join(draft.hints),
         "workStatus": "PRIVATE",
@@ -2192,36 +2387,18 @@ def _draft_to_payload(
 
 
 def _step_to_payload(
-    step: RecipeStep, ingredients: list[str], inferrer: AnnotationInferrer
+    step: RecipeStep,
+    ingredients: list[str],
+    inferrer: AnnotationInferrer,
+    catalog: ModeCatalog = BUILTIN_CATALOG,
 ) -> dict[str, Any]:
-    annotations = _step_annotations(step, ingredients, inferrer)
-    payload: dict[str, Any] = {"type": "STEP", "text": step.text}
+    text, annotations = render_step_for_upload(step, ingredients, inferrer, catalog)
+    payload: dict[str, Any] = {"type": "STEP", "text": text}
     if annotations:
         payload["annotations"] = [
-            _annotation_to_payload(annotation, step.text) for annotation in annotations
+            _annotation_to_payload(annotation, text) for annotation in annotations
         ]
     return payload
-
-
-def _step_annotations(
-    step: RecipeStep, ingredients: list[str], inferrer: AnnotationInferrer
-) -> list[StepAnnotation]:
-    explicit = step.annotations
-    if any(a.type == StepAnnotationType.INGREDIENT for a in explicit):
-        return list(explicit)
-    inferred = inferrer.infer(step.text, ingredients)
-    if not explicit:
-        return inferred
-    links = [
-        link
-        for link in inferred
-        if link.type == StepAnnotationType.INGREDIENT
-        and all(
-            link.offset + link.length <= a.offset or link.offset >= a.offset + a.length
-            for a in explicit
-        )
-    ]
-    return sorted([*explicit, *links], key=lambda a: a.offset)
 
 
 def _annotation_to_payload(annotation: StepAnnotation, text: str) -> dict[str, Any]:
@@ -2246,4 +2423,33 @@ def _utf16_length(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-__all__ = ["CookidoughSession", "CookidoughSessionProtocol"]
+# Custom recipes carry 26-character Crockford base32 ULIDs (e.g. "01M5A79NY53CEKEW6NKVYBFSTW").
+_CUSTOM_RECIPE_ID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$", re.IGNORECASE)
+
+
+def is_custom_recipe_id(recipe_id: str) -> bool:
+    """Return True when ``recipe_id`` matches the platform's custom-recipe ULID format."""
+    return bool(_CUSTOM_RECIPE_ID_RE.fullmatch(recipe_id.strip()))
+
+
+def split_recipe_ids(recipe_ids: list[str]) -> tuple[list[str], list[str]]:
+    """Split a mixed list of recipe IDs into ``(catalogue_ids, custom_ulids)``."""
+    catalog: list[str] = []
+    custom: list[str] = []
+    for raw in recipe_ids:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if is_custom_recipe_id(cleaned):
+            custom.append(cleaned.upper())
+        else:
+            catalog.append(cleaned)
+    return catalog, custom
+
+
+__all__ = [
+    "CookidoughSession",
+    "CookidoughSessionProtocol",
+    "is_custom_recipe_id",
+    "split_recipe_ids",
+]

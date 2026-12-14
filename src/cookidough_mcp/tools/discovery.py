@@ -15,8 +15,9 @@ def register(mcp: MCPServer) -> None:
     @mcp.tool()
     async def search_recipes(
         ctx: ToolContext,
-        query: str,
+        query: str = "",
         limit: int = 10,
+        page: int = 0,
         max_total_minutes: int | None = None,
         difficulty: str | None = None,
         categories: list[str] | None = None,
@@ -28,11 +29,13 @@ def register(mcp: MCPServer) -> None:
         accessories: list[str] | None = None,
         sort_by: str | None = None,
     ) -> list[RecipeSearchResult]:
-        """Search the recipe catalogue by keyword, optionally filtered.
+        """Search the recipe catalogue by keyword and/or filters.
 
         Returns up to ``limit`` (default 10, max 50) matching recipes sorted
-        by the platform's own relevance ranking. The query is matched against the
-        configured locale (`COOKIDOUGH_COUNTRY` / `COOKIDOUGH_LANGUAGE`).
+        by the platform's own relevance ranking; use ``page`` (0-based) to
+        paginate further. ``query`` may be empty when searching purely by
+        filters. The search runs against the configured locale
+        (`COOKIDOUGH_COUNTRY` / `COOKIDOUGH_LANGUAGE`).
 
         All filters are optional and follow the platform's web search:
         ``max_total_minutes`` caps the total time; ``difficulty`` is
@@ -45,6 +48,7 @@ def register(mcp: MCPServer) -> None:
         return await get_context(ctx).session.search_recipes(
             query,
             limit,
+            page=page,
             max_total_minutes=max_total_minutes,
             difficulty=difficulty,
             categories=categories,

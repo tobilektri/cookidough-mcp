@@ -14,9 +14,16 @@ from typing import ClassVar
 
 from .annotation_models import ModeName, StepAnnotation, StepAnnotationType, TtsAnnotation
 from .annotations import AnnotationInferrer
+from .editor_format import (
+    UNPARSED_SETTING_HINT_RE,
+    build_annotation_preview,
+    normalize_editor_text,
+)
 from .editor_rules import off_time_grid
+from .mode_catalog import BUILTIN_CATALOG
 from .models import (
     CustomRecipeDraft,
+    ModeCatalog,
     QualityIssue,
     QualityIssueSeverity,
     QualityReport,
@@ -24,23 +31,6 @@ from .models import (
 
 _GUIDED_COOKING_ANNOTATION_TYPES = frozenset({StepAnnotationType.TTS, StepAnnotationType.MODE})
 
-_TIME_PATTERN = re.compile(
-    r"\b\d+([.,]\d+)?\s*(s|sek|sec|seconds?|sekunden?|"
-    r"min|minutes?|minuten?|h|hours?|stunden?)\b",
-    re.IGNORECASE,
-)
-# Speed indicator. Accepts the canonical ``Stufe N`` / ``speed N`` form as
-# well as the compound shorthands that the platform also emits in step text:
-# ``Sanftrührstufe`` (soft mode), ``Teigstufe`` / ``Knetstufe`` (dough mode).
-# Kept in sync with the inferrer's TTS / dough patterns so the quality gate
-# does not penalise wording that the inferrer would happily annotate.
-_SPEED_PATTERN = re.compile(
-    r"\b(?:"
-    r"(?:stufe|speed|level)\s*(?:[0-9]+(?:[.,][0-9]+)?|sanft|soft|teig|dough)"
-    r"|Sanftrührstufe|Teigstufe|Knetstufe"
-    r")\b",
-    re.IGNORECASE,
-)
 # Temperature signal. The classic ``<n> °C`` / ``Varoma`` plus the TM7
 # ``Bratfunktion <leicht|intensiv>`` mode, which carries an implicit
 # 140-160 °C setting and replaces the explicit °C in modern step text.
@@ -91,40 +81,60 @@ class QualityRule(ABC):
     max_deduction: ClassVar[int]
 
     @abstractmethod
-    def evaluate(self, draft: CustomRecipeDraft) -> RuleResult:
+    def evaluate(self, draft: CustomRecipeDraft, catalog: ModeCatalog | None = None) -> RuleResult:
         raise NotImplementedError
 
 
 class TimeAndSpeedAnnotationRule(QualityRule):
+    """Verify every cooking step actually produces a guided-cooking annotation.
+
+    Checking against :class:`AnnotationInferrer` ensures prose like
+    ``"5 Minuten auf Stufe 3 rühren"`` (which contains time and speed words but
+    cannot be parsed into a TTS span) is caught instead of slipping past the
+    quality gate with zero guided-cooking settings.
+    """
+
     name = "time_speed_annotation"
     weight = 8
     max_deduction = 50
 
-    def evaluate(self, draft: CustomRecipeDraft) -> RuleResult:
+    def evaluate(self, draft: CustomRecipeDraft, catalog: ModeCatalog | None = None) -> RuleResult:
+        inferrer = AnnotationInferrer.for_tools(draft.tools, catalog)
         issues: list[QualityIssue] = []
         missing = 0
         for index, step in enumerate(draft.steps):
-            if not _OPERATION_PATTERN.search(step.text):
-                continue
             # Only TTS / MODE annotations express a time + speed intent
             # explicitly; an INGREDIENT-only annotation does not excuse a
-            # missing free-text guided-cooking phrase.
+            # missing guided-cooking phrase.
             if any(a.type in _GUIDED_COOKING_ANNOTATION_TYPES for a in step.annotations):
                 continue
-            has_time = bool(_TIME_PATTERN.search(step.text))
-            has_speed = bool(_SPEED_PATTERN.search(step.text))
-            if has_time and has_speed:
+            inferred, rejected = inferrer.infer_checked(normalize_editor_text(step.text), ())
+            if any(a.type in _GUIDED_COOKING_ANNOTATION_TYPES for a in inferred):
+                continue
+            # EditorLimitsRule already reports a specific reason for rejected settings.
+            if rejected:
+                continue
+            mentions_setting = bool(UNPARSED_SETTING_HINT_RE.search(step.text))
+            if not _OPERATION_PATTERN.search(step.text) and not mentions_setting:
                 continue
             missing += 1
+            if mentions_setting:
+                message = (
+                    "Step mentions a Thermomix setting or mode, but none was recognised "
+                    "for guided cooking (use Cookidoo notation like '3 Min./120°C/Stufe 1' "
+                    "or 'Teig kneten/2 Min.')."
+                )
+            else:
+                message = (
+                    "Step is missing a guided-cooking setting "
+                    "(e.g., '5 Min./100°C/Stufe 3' or '5 min / speed 3')."
+                )
             issues.append(
                 QualityIssue(
                     step_index=index,
                     rule=self.name,
                     severity=QualityIssueSeverity.WARNING,
-                    message=(
-                        "Step is missing an explicit time and/or speed annotation "
-                        "for guided cooking (e.g., '5 min / speed 3')."
-                    ),
+                    message=message,
                 )
             )
         return RuleResult(issues=issues, deduction=min(self.weight * missing, self.max_deduction))
@@ -135,7 +145,8 @@ class TemperatureRule(QualityRule):
     weight = 10
     max_deduction = 10
 
-    def evaluate(self, draft: CustomRecipeDraft) -> RuleResult:
+    def evaluate(self, draft: CustomRecipeDraft, catalog: ModeCatalog | None = None) -> RuleResult:
+        del catalog
         cooking_steps = [
             (i, step) for i, step in enumerate(draft.steps) if _is_thermal_step(step.text)
         ]
@@ -173,7 +184,8 @@ class AccessoryRule(QualityRule):
     weight = 6
     max_deduction = 6
 
-    def evaluate(self, draft: CustomRecipeDraft) -> RuleResult:
+    def evaluate(self, draft: CustomRecipeDraft, catalog: ModeCatalog | None = None) -> RuleResult:
+        del catalog
         if any(_ACCESSORY_PATTERN.search(step) for step in draft.step_texts):
             return RuleResult(issues=[], deduction=0)
         return RuleResult(
@@ -198,7 +210,8 @@ class ParallelizationRule(QualityRule):
     weight = 4
     max_deduction = 4
 
-    def evaluate(self, draft: CustomRecipeDraft) -> RuleResult:
+    def evaluate(self, draft: CustomRecipeDraft, catalog: ModeCatalog | None = None) -> RuleResult:
+        del catalog
         if len(draft.steps) <= _PARALLELIZATION_LONG_RECIPE_THRESHOLD:
             return RuleResult(issues=[], deduction=0)
         if any(_PARALLEL_PATTERN.search(step) for step in draft.step_texts):
@@ -227,7 +240,7 @@ class IngredientReferenceRule(QualityRule):
     by construction identical to "the upload would annotate it". That
     avoids the substring inflation of the previous heuristic
     (``"salz" in "salat"`` → false positive) and inherits the inferrer's
-    multi-locale head-extraction and compound-prefix tolerance.
+    verbatim + multi-locale head-extraction and compound-prefix tolerance.
     """
 
     name = "ingredient_step_link"
@@ -235,15 +248,28 @@ class IngredientReferenceRule(QualityRule):
     max_deduction = 24
 
     def __init__(self, inferrer: AnnotationInferrer | None = None) -> None:
-        self._inferrer = inferrer if inferrer is not None else AnnotationInferrer()
+        self._inferrer = inferrer
 
-    def evaluate(self, draft: CustomRecipeDraft) -> RuleResult:
+    def evaluate(self, draft: CustomRecipeDraft, catalog: ModeCatalog | None = None) -> RuleResult:
+        inferrer = (
+            self._inferrer
+            if self._inferrer is not None
+            else AnnotationInferrer.for_tools(draft.tools, catalog)
+        )
+        norm_ingredients = [normalize_editor_text(ing) for ing in draft.ingredients]
         referenced: set[str] = set()
         for step in draft.steps:
-            for annotation in self._inferrer.infer(step.text, draft.ingredients):
+            for annotation in step.annotations:
+                if annotation.type == StepAnnotationType.INGREDIENT:
+                    referenced.add(normalize_editor_text(annotation.data.description))
+            for annotation in inferrer.infer(normalize_editor_text(step.text), norm_ingredients):
                 if annotation.type == StepAnnotationType.INGREDIENT:
                     referenced.add(annotation.data.description)
-        missing = [ing for ing in draft.ingredients if ing not in referenced]
+        missing = [
+            ing
+            for ing, norm in zip(draft.ingredients, norm_ingredients, strict=True)
+            if norm not in referenced
+        ]
         if not missing:
             return RuleResult(issues=[], deduction=0)
         sample = ", ".join(missing[:6]) + ("..." if len(missing) > 6 else "")
@@ -273,14 +299,16 @@ class EditorLimitsRule(QualityRule):
     weight = 8
     max_deduction = 24
 
-    def evaluate(self, draft: CustomRecipeDraft) -> RuleResult:
-        inferrer = AnnotationInferrer.for_tools(draft.tools)
+    def evaluate(self, draft: CustomRecipeDraft, catalog: ModeCatalog | None = None) -> RuleResult:
+        inferrer = AnnotationInferrer.for_tools(draft.tools, catalog)
         issues: list[QualityIssue] = []
         dropped = 0
         for index, step in enumerate(draft.steps):
             annotations = list(step.annotations)
             if not annotations:
-                annotations, rejected = inferrer.infer_checked(step.text, draft.ingredients)
+                annotations, rejected = inferrer.infer_checked(
+                    normalize_editor_text(step.text), draft.ingredients
+                )
                 for item in rejected:
                     dropped += 1
                     issues.append(
@@ -333,19 +361,21 @@ class QualityScorer:
         self._threshold = threshold
         self._rules = rules if rules is not None else default_rules()
 
-    def score(self, draft: CustomRecipeDraft) -> QualityReport:
+    def score(self, draft: CustomRecipeDraft, catalog: ModeCatalog | None = None) -> QualityReport:
         issues: list[QualityIssue] = []
         deduction = 0
         for rule in self._rules:
-            result = rule.evaluate(draft)
+            result = rule.evaluate(draft, catalog=catalog)
             issues.extend(result.issues)
             deduction += result.deduction
         score = max(0, 100 - deduction)
+        effective_catalog = catalog if catalog is not None else BUILTIN_CATALOG
         return QualityReport(
             score=score,
             threshold=self._threshold,
             meets_bar=score >= self._threshold,
             issues=issues,
+            annotations_preview=build_annotation_preview(draft, effective_catalog),
         )
 
 

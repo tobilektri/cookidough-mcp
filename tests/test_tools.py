@@ -548,3 +548,105 @@ async def test_get_cooking_history_tool(registered_mcp: MCPServer, fake_mcp_cont
     history = await _tool_fn(registered_mcp, "get_cooking_history")(fake_mcp_context, limit=5)
     assert history[0].recipe.id == "hist1"
     assert history[0].cooked_at is not None
+
+
+async def test_generate_recipe_structure_strips_list_markers_only(
+    registered_mcp: MCPServer, fake_mcp_context: Any
+) -> None:
+    draft = await _tool_fn(registered_mcp, "generate_recipe_structure")(
+        fake_mcp_context,
+        name="Curry",
+        ingredients=["200 g Zwiebeln"],
+        steps=[
+            "1. Zwiebeln in den Mixtopf geben.",
+            "- 15 Min./100°C/Stufe 1 dünsten.",
+            "15 Min./100°C/Stufe 1 weiterkochen.",
+        ],
+    )
+    assert [step.text for step in draft.steps] == [
+        "Zwiebeln in den Mixtopf geben.",
+        "15 Min./100°C/Stufe 1 dünsten.",
+        "15 Min./100°C/Stufe 1 weiterkochen.",
+    ]
+
+
+async def test_update_custom_recipe_steps_tool_accepts_strings_and_strips_markers(
+    registered_mcp: MCPServer, fake_mcp_context: Any, fake_session: Any
+) -> None:
+    result = await _tool_fn(registered_mcp, "update_custom_recipe_steps")(
+        fake_mcp_context,
+        recipe_id="01K2ABC3DEF4GHJ5KMN6PQR7ST",
+        steps=[
+            "1. 1 Zwiebel 5 Sek./Stufe 5 zerkleinern.",
+            RecipeStep(text="2. 10 Min./100°C/Stufe 1 dünsten."),
+        ],
+        ingredients=["1 Zwiebel"],
+    )
+    assert result.recipe_id == "01K2ABC3DEF4GHJ5KMN6PQR7ST"
+    assert result.step_count == 2
+    [(rid, sent_steps, sent_ingredients)] = fake_session.calls.update_steps
+    assert rid == "01K2ABC3DEF4GHJ5KMN6PQR7ST"
+    assert [s.text for s in sent_steps] == [
+        "1 Zwiebel 5 Sek./Stufe 5 zerkleinern.",
+        "2. 10 Min./100°C/Stufe 1 dünsten.",
+    ]
+    assert sent_ingredients == ["1 Zwiebel"]
+
+
+async def test_get_calendar_week_defaults_to_today(
+    registered_mcp: MCPServer, fake_mcp_context: Any
+) -> None:
+    days = await _tool_fn(registered_mcp, "get_calendar_week")(fake_mcp_context)
+    assert days[0].id == date.today().isoformat()  # noqa: DTZ011
+
+
+async def test_calendar_tools_auto_route_mixed_catalogue_and_custom_ids(
+    registered_mcp: MCPServer, fake_mcp_context: Any, fake_session: Any
+) -> None:
+    day = date(2026, 6, 1)
+    custom_ulid = "01K2ABC3DEF4GHJ5KMN6PQR7ST"
+
+    added = await _tool_fn(registered_mcp, "add_recipes_to_calendar")(
+        fake_mcp_context, day=day, recipe_ids=["r12345", custom_ulid]
+    )
+    assert fake_session.calls.add_recipes_to_calendar == [(day, ["r12345"])]
+    assert fake_session.calls.add_custom_recipes_to_calendar == [(day, [custom_ulid])]
+    assert custom_ulid in added.custom_recipe_ids
+
+    await _tool_fn(registered_mcp, "remove_recipe_from_calendar")(
+        fake_mcp_context, day=day, recipe_id=custom_ulid
+    )
+    assert fake_session.calls.remove_custom_recipe_from_calendar == [(day, custom_ulid)]
+    assert fake_session.calls.remove_recipe_from_calendar == []
+
+
+async def test_shopping_tools_auto_route_mixed_catalogue_and_custom_ids(
+    registered_mcp: MCPServer, fake_mcp_context: Any, fake_session: Any
+) -> None:
+    custom_ulid = "01K2ABC3DEF4GHJ5KMN6PQR7ST"
+
+    add_msg = await _tool_fn(registered_mcp, "add_recipes_to_shopping_list")(
+        fake_mcp_context, recipe_ids=["r12345", custom_ulid]
+    )
+    assert fake_session.calls.add_recipes_to_shopping_list == [["r12345"]]
+    assert fake_session.calls.add_custom_recipes_to_shopping_list == [[custom_ulid]]
+    assert "2 recipe(s)" in add_msg
+    assert "5 new item(s)" in add_msg
+
+    remove_msg = await _tool_fn(registered_mcp, "remove_recipes_from_shopping_list")(
+        fake_mcp_context, recipe_ids=["r12345", custom_ulid]
+    )
+    assert fake_session.calls.remove_recipes_from_shopping_list == [["r12345"]]
+    assert fake_session.calls.remove_custom_recipes_from_shopping_list == [[custom_ulid]]
+    assert "2 recipe(s)" in remove_msg
+
+
+async def test_search_recipes_supports_empty_query_and_pagination(
+    registered_mcp: MCPServer, fake_mcp_context: Any, fake_session: Any
+) -> None:
+    results = await _tool_fn(registered_mcp, "search_recipes")(
+        fake_mcp_context, query="", limit=20, page=2
+    )
+    assert results[0].url == "https://cookidoo.de/recipes/recipe/de-DE/s1"
+    assert fake_session.calls.search_recipes == [("", 20)]
+    assert fake_session.calls.search_filters[-1]["page"] == 2

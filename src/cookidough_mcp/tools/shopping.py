@@ -13,6 +13,7 @@ from ..models import (
     ShoppingList,
     ShoppingListItem,
 )
+from ..session import split_recipe_ids
 
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
@@ -37,10 +38,10 @@ def register(mcp: MCPServer) -> None:
     ) -> str:
         """Add recipe ingredients to the shopping list (two modes).
 
-        Pass EITHER ``recipe_ids`` (add the ingredients of those catalogue
-        recipes) OR ``from_date`` + ``to_date`` (add every recipe planned in
-        the calendar within that inclusive range — max 4 weeks — including
-        custom recipes, deduplicated across days).
+        Pass EITHER ``recipe_ids`` (catalogue and custom ULIDs may be mixed —
+        custom IDs are routed automatically) OR ``from_date`` + ``to_date``
+        (add every recipe planned in the calendar within that inclusive range —
+        max 4 weeks — including custom recipes, deduplicated across days).
         """
         session = get_context(ctx).session
         range_given = from_date is not None or to_date is not None
@@ -49,9 +50,16 @@ def register(mcp: MCPServer) -> None:
                 "Pass either recipe_ids or a from_date/to_date range — not both, not neither."
             )
         if recipe_ids is not None:
-            added = await session.add_recipes_to_shopping_list(recipe_ids)
+            catalog, custom = split_recipe_ids(recipe_ids)
+            if not catalog and not custom:
+                raise ValueError("Provide at least one recipe ID.")
+            added = 0
+            if catalog:
+                added += await session.add_recipes_to_shopping_list(catalog)
+            if custom:
+                added += await session.add_custom_recipes_to_shopping_list(custom)
             return (
-                f"Added ingredients of {len(recipe_ids)} recipe(s); "
+                f"Added ingredients of {len(catalog) + len(custom)} recipe(s); "
                 f"{added} new item(s) appended to the list."
             )
         if from_date is None or to_date is None:
@@ -73,9 +81,14 @@ def register(mcp: MCPServer) -> None:
 
     @mcp.tool()
     async def remove_recipes_from_shopping_list(ctx: ToolContext, recipe_ids: list[str]) -> str:
-        """Remove the ingredients of the given recipes from the shopping list."""
-        await get_context(ctx).session.remove_recipes_from_shopping_list(recipe_ids)
-        return f"Removed ingredients of {len(recipe_ids)} recipe(s)."
+        """Remove the ingredients of the given recipes (catalogue or custom) from the list."""
+        session = get_context(ctx).session
+        catalog, custom = split_recipe_ids(recipe_ids)
+        if catalog:
+            await session.remove_recipes_from_shopping_list(catalog)
+        if custom:
+            await session.remove_custom_recipes_from_shopping_list(custom)
+        return f"Removed ingredients of {len(catalog) + len(custom)} recipe(s)."
 
     @mcp.tool()
     async def add_additional_items(ctx: ToolContext, names: list[str]) -> list[ShoppingListItem]:

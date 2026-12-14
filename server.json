@@ -1,10 +1,10 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.Poket-Jony/cookidough-mcp",
+  "name": "io.github.tobilektri/cookidough-mcp",
   "title": "Cookidough (unofficial Thermomix Cookidoo)",
   "description": "Search, plan, shop and upload guided-cooking recipes on the Thermomix Cookidoo platform",
   "repository": {
-    "url": "https://github.com/Poket-Jony/cookidough-mcp",
+    "url": "https://github.com/tobilektri/cookidough-mcp",
     "source": "github"
   },
   "version": "0.1.0",

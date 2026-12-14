@@ -243,6 +243,8 @@ def test_scorer_returns_high_score_for_annotated_draft(
     report = QualityScorer(threshold=70).score(annotated_draft)
     assert report.score >= 70
     assert report.meets_bar is True
+    assert report.annotations_preview is not None
+    assert report.annotations_preview.has_guided_cooking_settings is True
 
 
 def test_scorer_returns_low_score_for_bare_draft(
@@ -252,3 +254,35 @@ def test_scorer_returns_low_score_for_bare_draft(
     assert report.score < 70
     assert report.meets_bar is False
     assert report.issues
+    assert report.annotations_preview is not None
+    assert report.annotations_preview.has_guided_cooking_settings is False
+
+
+def test_time_step_rule_catches_unstructured_prose_that_inferrer_cannot_parse() -> None:
+    """Prose like '5 Minuten auf Stufe 3 rühren' contains time and speed words
+    but produces no TTS annotation — it must be flagged instead of passing."""
+    draft = CustomRecipeDraft(
+        name="Prose",
+        ingredients=["200 ml Milch"],
+        steps=_steps("Milch 5 Minuten auf Stufe 3 rühren."),
+    )
+
+    result = TimeAndSpeedAnnotationRule().evaluate(draft)
+
+    assert result.deduction == TimeAndSpeedAnnotationRule.weight
+    assert len(result.issues) == 1
+    assert "none was recognised" in result.issues[0].message
+
+
+def test_time_step_rule_accepts_title_modes_without_slash_tts() -> None:
+    draft = CustomRecipeDraft(
+        name="Bread",
+        ingredients=["500 g Mehl"],
+        steps=_steps("500 g Mehl Teig kneten/2 Min. verkneten."),
+        tools=["TM6"],
+    )
+
+    result = TimeAndSpeedAnnotationRule().evaluate(draft)
+
+    assert result.deduction == 0
+    assert result.issues == []

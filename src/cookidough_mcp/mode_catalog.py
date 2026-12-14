@@ -16,7 +16,10 @@ from .editor_rules import (
     BLEND_SPEEDS,
     BLEND_TIME_SECONDS,
     BROWNING_TEMPERATURES,
+    BROWNING_TIME_SECONDS,
     DOUGH_TIME_SECONDS,
+    MAX_HEATING_SPEED,
+    MAX_TIME_SECONDS,
     STEAMING_SPEEDS,
     TTS_TEMPERATURES,
     VAROMA_TEMPERATURE,
@@ -24,6 +27,7 @@ from .editor_rules import (
     WARM_UP_TEMPERATURES,
     EditorVariant,
     mode_available,
+    varoma_is_temperature,
 )
 from .models import AvailableModes, ModeCatalog, ModeSpelling, ThermomixMode
 
@@ -45,6 +49,7 @@ class _EditorDialogParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.section: str | None = None
         self.radios: dict[str, list[tuple[str, str, str]]] = {name: [] for name in _SECTIONS}
+        self.section_attrs: dict[str, dict[str, str]] = {}
         self.tm7_labels: set[str] = set()
         self._last_text = ""
 
@@ -52,6 +57,7 @@ class _EditorDialogParser(HTMLParser):
         attributes = {key: value or "" for key, value in attrs}
         if tag in _SECTIONS:
             self.section = tag
+            self.section_attrs.setdefault(tag, attributes)
         elif tag == "input" and self.section and attributes.get("type") == "radio":
             title = attributes.get("header-title") or self._last_text.strip()
             self.radios[self.section].append(
@@ -89,6 +95,10 @@ def parse_editor_html(html: str) -> ModeCatalog:
     def titled(section: str) -> dict[str, str]:
         return {value: title for value, title, _ in parser.radios[section]}
 
+    time_attrs = parser.section_attrs.get("cr-tts-time", {})
+    speed_attrs = parser.section_attrs.get("cr-tts-speed", {})
+    temperature_attrs = parser.section_attrs.get("cr-tts-temperature", {})
+
     return ModeCatalog(
         modes=[
             ThermomixMode(name=value, title=title, tm7_only=element_id in parser.tm7_labels)
@@ -100,6 +110,12 @@ def parse_editor_html(html: str) -> ModeCatalog:
         pulse_counts=values("cr-tts-pulse-count"),
         steaming_accessories=titled("cr-tts-steaming-accessory"),
         browning_powers=titled("cr-tts-browning-power"),
+        labels={
+            "minutes": time_attrs.get("minutes-translation", "Min."),
+            "seconds": time_attrs.get("seconds-translation", "Sek."),
+            "speed": speed_attrs.get("speed-translation", "Stufe"),
+            "varoma": temperature_attrs.get("varoma-translation", "Varoma"),
+        },
         source="live",
     )
 
@@ -124,38 +140,88 @@ BUILTIN_CATALOG = ModeCatalog(
         "VaromaAndSimmeringBasket": "in beidem",
     },
     browning_powers={"Gentle": "Leicht", "Intense": "Intensiv"},
+    labels={"minutes": "Min.", "seconds": "Sek.", "speed": "Stufe", "varoma": "Varoma"},
     source="builtin",
 )
 """Snapshot of cookidoo.de (de-DE) on 2026-10-20, used when the page cannot be read."""
 
-_SPELLING: dict[ModeName, tuple[str, str]] = {
-    ModeName.DOUGH: (
-        "{title}/2 Min.",
-        f"{DOUGH_TIME_SECONDS[0]} s to {DOUGH_TIME_SECONDS[1] // 60} min",
-    ),
-    ModeName.TURBO: ("{title}/1 Sek.", "0.5, 1 or 2 s; TM7 also '/3x' pulses (1-9)"),
-    ModeName.BLEND: (
-        "{title}/1 Min./Stufe 8",
-        f"speed {', '.join(BLEND_SPEEDS)}; {BLEND_TIME_SECONDS[0]} s to "
-        f"{BLEND_TIME_SECONDS[1] // 60} min",
-    ),
-    ModeName.WARM_UP: (
-        "{title}/65°C/Stufe 1",
-        f"{WARM_UP_TEMPERATURES[0]}-{WARM_UP_TEMPERATURES[-1]} °C; speed "
-        f"{', '.join(WARM_UP_SPEEDS)} (default soft)",
-    ),
-    ModeName.RICE_COOKER: ("[{title}]", "no values"),
-    ModeName.STEAMING: (
-        "{title}/20 Min./Stufe 1/im Varoma",
-        f"speed {STEAMING_SPEEDS[0]}-{STEAMING_SPEEDS[-1]}, optional Linkslauf; im Varoma "
-        "(default), im Gareinsatz or in beidem; up to 99 min",
-    ),
-    ModeName.BROWNING: (
-        "{title}/10 Min./160°C/Leicht",
-        f"{BROWNING_TEMPERATURES[0]}-{BROWNING_TEMPERATURES[-1]} °C in 5 °C steps; "
-        "up to 30 min (default 10); Leicht (default) or Intensiv",
-    ),
-}
+
+def _mode_example(name: ModeName, title: str, catalog: ModeCatalog) -> str:
+    minutes = catalog.labels.get("minutes", "Min.")
+    seconds = catalog.labels.get("seconds", "Sek.")
+    speed = catalog.labels.get("speed", "Stufe")
+    if name is ModeName.DOUGH:
+        return f"{title}/2 {minutes}"
+    if name is ModeName.TURBO:
+        return f"{title}/1 {seconds}"
+    if name is ModeName.BLEND:
+        return f"{title}/1 {minutes}/{speed} 8"
+    if name is ModeName.WARM_UP:
+        return f"{title}/65°C/{speed} 1"
+    if name is ModeName.RICE_COOKER:
+        return f"[{title}]"
+    if name is ModeName.STEAMING:
+        accessory = catalog.steaming_accessories.get("Varoma", "im Varoma")
+        return f"{title}/20 {minutes}/{speed} 1/{accessory}"
+    if name is ModeName.BROWNING:
+        power = catalog.browning_powers.get("Gentle", "Leicht")
+        return f"{title}/10 {minutes}/160°C/{power}"
+    return title
+
+
+def _mode_limits(name: ModeName, catalog: ModeCatalog, variant: EditorVariant) -> str:
+    catalog_speeds = set(catalog.speeds) if catalog.speeds else None
+    catalog_temps = set(catalog.temperatures) if catalog.temperatures else None
+
+    if name is ModeName.DOUGH:
+        return f"{DOUGH_TIME_SECONDS[0]} s to {DOUGH_TIME_SECONDS[1] // 60} min"
+    if name is ModeName.TURBO:
+        times = " / ".join(catalog.turbo_times) if catalog.turbo_times else "0.5 / 1 / 2"
+        if variant is EditorVariant.TM7 and catalog.pulse_counts:
+            pulses = f"; optional pulses {catalog.pulse_counts[0]}x-{catalog.pulse_counts[-1]}x"
+        else:
+            pulses = ""
+        return f"time {times} s{pulses}"
+    if name is ModeName.BLEND:
+        speeds = [s for s in BLEND_SPEEDS if catalog_speeds is None or s in catalog_speeds]
+        return (
+            f"speed {', '.join(speeds)}; "
+            f"{BLEND_TIME_SECONDS[0]} s to {BLEND_TIME_SECONDS[1] // 60} min"
+        )
+    if name is ModeName.WARM_UP:
+        temps = [t for t in WARM_UP_TEMPERATURES if catalog_temps is None or t in catalog_temps]
+        speeds = [s for s in WARM_UP_SPEEDS if catalog_speeds is None or s in catalog_speeds]
+        temp_range = f"{temps[0]}-{temps[-1]} °C" if temps else "37-90 °C"
+        return f"{temp_range}; speed {', '.join(speeds)} (default soft)"
+    if name is ModeName.RICE_COOKER:
+        return "no values"
+    if name is ModeName.STEAMING:
+        speeds = [s for s in STEAMING_SPEEDS if catalog_speeds is None or s in catalog_speeds]
+        accessories = (
+            " / ".join(catalog.steaming_accessories.values())
+            if catalog.steaming_accessories
+            else "im Varoma / im Gareinsatz / in beidem"
+        )
+        default_acc = catalog.steaming_accessories.get("Varoma", "im Varoma")
+        speed_range = f"{speeds[0]}-{speeds[-1]}" if speeds else "soft-5"
+        return (
+            f"speed {speed_range}, optional Linkslauf; {accessories} (default {default_acc}); "
+            f"up to {MAX_TIME_SECONDS // 60} min"
+        )
+    if name is ModeName.BROWNING:
+        temps = [t for t in BROWNING_TEMPERATURES if catalog_temps is None or t in catalog_temps]
+        powers = (
+            " / ".join(catalog.browning_powers.values())
+            if catalog.browning_powers
+            else "Leicht / Intensiv"
+        )
+        default_power = catalog.browning_powers.get("Gentle", "Leicht")
+        temp_range = f"{temps[0]}-{temps[-1]} °C" if temps else "140-160 °C"
+        return (
+            f"{temp_range} in 5 °C steps; up to {BROWNING_TIME_SECONDS[1] // 60} min (default 10); "
+            f"{powers} (default {default_power})"
+        )
+    return ""
 
 
 def available_modes(catalog: ModeCatalog, variant: EditorVariant) -> AvailableModes:
@@ -174,18 +240,32 @@ def available_modes(catalog: ModeCatalog, variant: EditorVariant) -> AvailableMo
         ):
             unavailable.append(mode.title)
             continue
-        example, limits = _SPELLING[name]
         spellings.append(
             ModeSpelling(
-                name=name, title=mode.title, example=example.format(title=mode.title), limits=limits
+                name=name,
+                title=mode.title,
+                example=_mode_example(name, mode.title, catalog),
+                limits=_mode_limits(name, catalog, variant),
             )
         )
+    tts_temps = [
+        t for t in (catalog.temperatures or list(TTS_TEMPERATURES)) if t.isdigit() and int(t) <= 120
+    ]
     return AvailableModes(
         editor_variant="TM7" if variant is EditorVariant.TM7 else "TM6",
         modes=spellings,
         unavailable=unavailable,
         unsupported=unsupported,
+        tts_temperatures=tts_temps,
+        varoma_as_tts=(
+            varoma_is_temperature(variant)
+            and (not catalog.temperatures or VAROMA_TEMPERATURE in catalog.temperatures)
+        ),
+        max_heating_speed=MAX_HEATING_SPEED,
+        speeds=list(catalog.speeds),
+        labels=dict(catalog.labels),
         source=catalog.source,
+        note=catalog.note,
     )
 
 
